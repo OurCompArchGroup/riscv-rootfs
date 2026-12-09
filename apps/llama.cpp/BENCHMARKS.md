@@ -280,21 +280,11 @@ The default model preset is `stories15M`. With quantization left on, the file is
 binary. It prints prefill and decode cycles on stderr. The xsai ggml backend,
 when linked, prints one route report after the run.
 
-`XSAI_GGML_BACKEND=0` keeps the same binary on the ggml CPU path. `1` (or an
-unset variable) lets registered ops use xsai-blas plans. An op that is not in
-the map, or whose plan create/execute returns unsupported before any write,
-is counted as `cpu_fallback`.
-
-`XSAI_GGML_Q8` controls only Q8_0 `MUL_MAT` placement in a combined AME + XSAI
-build. `1` (default) places Q8_0 weights on the xsai buffer and lets the xsai
-adapter own the op; `0` leaves the weights on AME buffers. The AME Q8 path in
-this branch already delegates to the same xsai plan runtime, so the switch
-selects placement and trait ownership, not a different kernel. The rest of the
-xsai backend stays enabled either way. The rootfs wrapper exposes it as
-`--q8 on|off`. The route report prints `q8 probe_claims=`, `probe_declines=`,
-and `foreign_declines=` so a run can be checked for Q8 placement directly:
-with the switch on, every Q8 probe is claimed; with it off, every probe is
-declined and the weight stays on the AME buffer.
+The backend uses typed configuration. Q8, BF16, and FlashAttention routing are
+enabled by default; an embedding application may pass an
+`xsai_backend_config_t` to `xsai_backend_config_set()` before creating its
+context. Command-line environment variables do not change routing. Build with
+`GGML_XSAI_DIAGNOSTICS=ON` to include profiling and progress output.
 
 Host reference (generic xsai-blas, not a RISC-V result):
 
@@ -302,8 +292,7 @@ Host reference (generic xsai-blas, not a RISC-V result):
 MODEL_PATH="firmware/riscv-rootfs/apps/llama.cpp/models/stories15M/stories15M-q8_0.gguf"
 BIN="build/validation/stage9/llama-host/bin/llama-simple-xsai"
 
-XSAI_GGML_BACKEND=1 "$BIN" -m "$MODEL_PATH" -n 32 "Hello my name is"
-XSAI_GGML_BACKEND=0 "$BIN" -m "$MODEL_PATH" -n 32 "Hello my name is"
+"$BIN" -m "$MODEL_PATH" -n 32 "Hello my name is"
 ```
 
 RISC-V user-mode, after `make -C firmware/riscv-rootfs/apps/llama.cpp riscv`:

@@ -141,6 +141,7 @@ RISCV_MARCH ?= rv64gc_zba_zicbop
 RISCV_MABI ?= lp64d
 GGML_RV_AME ?= ON
 GGML_RV_ZVFBFWMA ?= OFF
+GGML_XSAI_DIAGNOSTICS ?= OFF
 # cmake cross-compile sysroot: prefer the active env/toolchain sysroot and
 # fall back only if nothing else is available.
 LLAMA_RISCV_SYSROOT ?= $(strip $(or $(RISCV_SYSROOT),$(QEMU_LD_PREFIX),$(shell [ -x "$(XSAI_RESOLVE_RISCV_ENV)" ] && "$(XSAI_RESOLVE_RISCV_ENV)" sysroot 2>/dev/null || true),$(shell $(RISCV_TRIPLE)-gcc -print-sysroot 2>/dev/null),$(RISCV)/sysroot,/opt/riscv/sysroot))
@@ -188,6 +189,7 @@ TARGET_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
 	-DGGML_RV_ZFH=ON \
 	-DGGML_RV_ZVFH=ON \
 	-DGGML_RV_ZVFBFWMA=$(GGML_RV_ZVFBFWMA) \
+	-DGGML_XSAI_DIAGNOSTICS=$(GGML_XSAI_DIAGNOSTICS) \
 	-DGGML_RVV=ON \
 	-DCMAKE_EXE_LINKER_FLAGS="$(ROOTFS_LINKER_FLAGS)" \
 	-DRISCV_SYSROOT=$(LLAMA_RISCV_SYSROOT) \
@@ -274,6 +276,7 @@ print-config:
 	@echo "LLAMA_DIRECT_MAP_MEM_SIZE=$(LLAMA_DIRECT_MAP_MEM_SIZE)"
 	@echo "GGML_RV_AME=$(GGML_RV_AME)"
 	@echo "GGML_RV_ZVFBFWMA=$(GGML_RV_ZVFBFWMA)"
+	@echo "GGML_XSAI_DIAGNOSTICS=$(GGML_XSAI_DIAGNOSTICS)"
 	@echo "QEMU_USER_CPU_FLAGS=$(QEMU_USER_CPU_FLAGS)"
 
 repo: source-ready
@@ -370,6 +373,7 @@ target-configure: xsai-blas | source-ready
 		cached_openssl=$$(grep '^LLAMA_OPENSSL:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_rv_ame=$$(grep '^GGML_RV_AME:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_zvfbfwma=$$(grep '^GGML_RV_ZVFBFWMA:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
+		cached_xsai_diagnostics=$$(grep '^GGML_XSAI_DIAGNOSTICS:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_xsai_blas=$$(grep '^XSAI_BLAS_HOME:PATH=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_xsai_blas_lib=$$(grep '^XSAI_BLAS_LIBRARY:FILEPATH=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_extra=$$(cat "$(TARGET_BUILD_DIR)/.extra-cmake-args" 2>/dev/null || true); \
@@ -380,6 +384,7 @@ target-configure: xsai-blas | source-ready
 		expected_openssl='OFF'; \
 		expected_rv_ame='$(GGML_RV_AME)'; \
 		expected_zvfbfwma='$(GGML_RV_ZVFBFWMA)'; \
+		expected_xsai_diagnostics='$(GGML_XSAI_DIAGNOSTICS)'; \
 		if [ "$$cached_sysroot" != "$(LLAMA_RISCV_SYSROOT)" ] || \
 		   [ "$$cached_phys_base" != "$$expected_phys_base" ] || \
 		   [ "$$cached_mem_size" != "$$expected_mem_size" ] || \
@@ -388,6 +393,7 @@ target-configure: xsai-blas | source-ready
 		   [ "$$cached_openssl" != "$$expected_openssl" ] || \
 		   [ "$$cached_rv_ame" != "$$expected_rv_ame" ] || \
 		   [ "$$cached_zvfbfwma" != "$$expected_zvfbfwma" ] || \
+		   [ "$$cached_xsai_diagnostics" != "$$expected_xsai_diagnostics" ] || \
 		   [ "$$cached_xsai_blas" != "$(TARGET_XSAI_BLAS_HOME)" ] || \
 		   [ "$$cached_xsai_blas_lib" != "$(TARGET_XSAI_BLAS_LIBRARY)" ] || \
 		   [ "$$cached_extra" != "$(TARGET_EXTRA_CMAKE_ARGS)" ]; then \

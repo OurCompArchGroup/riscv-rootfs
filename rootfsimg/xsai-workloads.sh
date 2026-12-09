@@ -9,46 +9,8 @@
 #   mnn-smoke / ncnn-smoke (opt-in app + additive manifest)
 #   hello_xsai / gemm_precomp / pmu_test
 #
-# Removed 2026-09-01: one-off experiment harnesses (BF16 whole-K/TR sweeps,
-# Q8 output-pipeline preflights, F16-via-BF16 batch probe, 15M infer, AME
-# large matmul, panel probe, FlashAttention sweep/ckpt variants) and their
-# local test switches.  Whole-K BF16 is the fixed AME path now.
-
-configure_llama_env()
-{
-  unset GGML_AME_BF16_PROFILE GGML_AME_BF16_PROGRESS GGML_AME_CKPT_ON_SHAPE \
-    GGML_AME_LOG GGML_AME_PROFILE GGML_AME_PANEL_LOG \
-    GGML_AME_PANEL_PROGRESS_LOG GGML_AME_TILE_PROGRESS_LOG \
-    GGML_XSAI_OP_PROFILE \
-    GGML_AME_CKPT_TILE GGML_AME_ASYNC_BATCH GGML_AME_ASYNC_REG_PAIRS \
-    GGML_AME_WHOLE_K_OUTPUT_PIPELINE GGML_AME_WHOLE_K_ACC_PIPELINE \
-    GGML_AME_WHOLE_K_VECTOR_AMAX GGML_AME_TRANSPOSED_C_EPILOGUE \
-    GGML_AME_DISABLE_PACKED_A_TILES GGML_AME_SKIP_TILE_B_ZERO \
-    GGML_AME_SKIP_TILE_C_ZERO GGML_AME_WHOLE_K_STATIC_SX GGML_AME_Q8_K32 \
-    GGML_AME_MX_CONFIG GGML_AME_MXFP4 GGML_AME_MXFP8 \
-    GGML_AME_MXFP8_FORMAT GGML_AME_MXFP4_K64 GGML_AME_MXFP4_LINE_PITCH \
-    GGML_AME_MXFP4_REUSE_ACTIVATION GGML_AME_RMSNORM_MXFP4 \
-    GGML_AME_SWIGLU_MXFP4 GGML_XSAI_FLASH_DIRECT_PANEL \
-    GGML_XSAI_VPANEL_DIRECT GGML_XSAI_VPANEL_LOG \
-    GGML_XSAI_FLASH_AME_LOG GGML_XSAI_REUSE_TRACE \
-    GGML_XSAI_OP_PROFILE_DETAIL GGML_XSAI_OP_PROGRESS_LOG
-
-  export GGML_AME_LOG="${XSAI_DEBUG:-0}"
-  export GGML_AME_PACKED_Q8=1
-  export GGML_AME_USE_PACKED_B_PANEL=1
-  export GGML_AME_WHOLE_K_Q8=1
-  export GGML_AME_WHOLE_K_FUSED_EPILOGUE=1
-  export GGML_AME_F16_BF16=1
-  export GGML_AME_F16_BF16_REQUIRE_AME_BUFFER=1
-  export GGML_AME_WHOLE_K_BF16=1
-  export GGML_AME_BF16_REG_PAIRS=2
-  export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
-
-  if [ "${XSAI_DEBUG:-0}" = 1 ]; then
-    export GGML_AME_PROFILE=1
-    export GGML_XSAI_OP_PROFILE=1
-  fi
-}
+# Backend routing and kernel variants are fixed at build time. Diagnostics are
+# enabled only by building with GGML_XSAI_DIAGNOSTICS=ON.
 
 run_and_capture()
 {
@@ -61,7 +23,6 @@ run_and_capture()
 
 run_llama_bench()
 {
-  configure_llama_env
   run_workload_cmd /bin/llama-bench \
     -m "$LLAMA_MODEL" \
     -t 1 -p 512 -n 0 \
@@ -70,20 +31,16 @@ run_llama_bench()
 
 run_llama_simple()
 {
-  configure_llama_env
   run_workload_cmd /bin/llama-simple-xsai -m "$LLAMA_MODEL" "$LLAMA_PROMPT"
 }
 
 run_llama_xsai()
 {
-  configure_llama_env
   run_workload_cmd /bin/llama-xsai --model "$LLAMA_MODEL" --prompt "$LLAMA_PROMPT"
 }
 
 run_llama_test_backend_ops()
 {
-  configure_llama_env
-
   echo "[xsai-workload] test-backend-ops AME MUL_MAT Q8_0/F32"
   (
     run_workload_cmd /bin/test-backend-ops \
@@ -116,7 +73,6 @@ run_llama_test_backend_ops()
 
 run_llama_bf16_test_ops()
 {
-  configure_llama_env
   echo "[xsai-workload] BF16_TESTS_BEGIN"
 
   if [ ! -x /bin/test-backend-ops ]; then
@@ -162,7 +118,6 @@ run_llama_bf16_test_ops()
 
 run_llama_fake_bench_suite()
 {
-  configure_llama_env
   status=0
   bench_args="-t ${XSAI_BENCH_THREADS:-1} -p ${XSAI_BENCH_PROMPT:-128}"
   bench_args="$bench_args -n ${XSAI_BENCH_DECODE:-0} -r ${XSAI_BENCH_REPEATS:-1}"

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 WORKLOADS = Path(__file__).resolve().parents[1] / "xsai-workloads.sh"
+LLAMA_WRAPPER = Path(__file__).resolve().parents[2] / "apps/llama.cpp/llama-xsai.sh"
 
 
 class AiWorkloadTests(unittest.TestCase):
@@ -49,38 +50,19 @@ class AiWorkloadTests(unittest.TestCase):
         (self.models / "mnn-input-0.txt").write_text("input")
         self.binary("MNNV2Basic.out", body)
 
-    def test_llama_environment_is_canonical(self):
-        script = (
-            "set -eu\n"
-            + self.source
-            + '\nconfigure_llama_env\n'
-            "printf '%s\\n' "
-            '"packed=$GGML_AME_PACKED_Q8" '
-            '"profile=${GGML_AME_PROFILE-}" '
-            '"ckpt=${GGML_AME_CKPT_ON_SHAPE-}" '
-            '"vpanel=${GGML_XSAI_VPANEL_DIRECT-}"\n'
-        )
-        result = subprocess.run(
-            ["/bin/sh"],
-            input=script,
-            text=True,
-            capture_output=True,
-            env={
-                **os.environ,
-                "XSAI_DEBUG": "0",
-                "GGML_AME_PROFILE": "1",
-                "GGML_AME_CKPT_ON_SHAPE": "1",
-                "GGML_XSAI_VPANEL_DIRECT": "1",
-            },
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("packed=1", result.stdout)
-        self.assertIn("profile=", result.stdout)
-        self.assertIn("ckpt=", result.stdout)
-        self.assertIn("vpanel=", result.stdout)
-        self.assertNotIn("profile=1", result.stdout)
-        self.assertNotIn("ckpt=1", result.stdout)
-        self.assertNotIn("vpanel=1", result.stdout)
+    def test_llama_backend_configuration_is_not_environment_driven(self):
+        for path in (WORKLOADS, LLAMA_WRAPPER):
+            source = path.read_text()
+            for forbidden in (
+                "configure_llama_env",
+                "GGML_AME_",
+                "XSAI_GGML_",
+                "GGML_XSAI_OP_PROFILE",
+                "GGML_XSAI_OP_PROGRESS",
+                "--xsai",
+                "--q8",
+            ):
+                self.assertNotIn(forbidden, source, f"{forbidden} in {path}")
 
     def test_mnn_failure_is_not_success(self):
         self.prepare_mnn("exit 7")

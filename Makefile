@@ -10,8 +10,8 @@ APPS_DIR = $(addprefix apps/, $(APPS))
 # Guest init configuration.  Keep this list minimal: only stable,
 # documented switches live here.  One-off experiment knobs (panel probe,
 # whole-K sweeps, output-pipeline preflights, flash-attn variants,
-# checkpoint-on-shape, sparse progress, async batching) were removed
-# 2026-09-01; whole-K BF16 is the fixed AME path in xsai-workloads.sh.
+# checkpoint-on-shape, sparse progress, async batching) were removed.
+# XSAI/AME routing is selected by the backend build and typed API.
 XSAI_INIT_MODE ?= manual
 ifeq ($(XSAI_INIT_MODE),ci)
 XSAI_WORKLOAD ?= llama-fake-bench-suite
