@@ -49,6 +49,39 @@ class AiWorkloadTests(unittest.TestCase):
         (self.models / "mnn-input-0.txt").write_text("input")
         self.binary("MNNV2Basic.out", body)
 
+    def test_llama_environment_is_canonical(self):
+        script = (
+            "set -eu\n"
+            + self.source
+            + '\nconfigure_llama_env\n'
+            "printf '%s\\n' "
+            '"packed=$GGML_AME_PACKED_Q8" '
+            '"profile=${GGML_AME_PROFILE-}" '
+            '"ckpt=${GGML_AME_CKPT_ON_SHAPE-}" '
+            '"vpanel=${GGML_XSAI_VPANEL_DIRECT-}"\n'
+        )
+        result = subprocess.run(
+            ["/bin/sh"],
+            input=script,
+            text=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                "XSAI_DEBUG": "0",
+                "GGML_AME_PROFILE": "1",
+                "GGML_AME_CKPT_ON_SHAPE": "1",
+                "GGML_XSAI_VPANEL_DIRECT": "1",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("packed=1", result.stdout)
+        self.assertIn("profile=", result.stdout)
+        self.assertIn("ckpt=", result.stdout)
+        self.assertIn("vpanel=", result.stdout)
+        self.assertNotIn("profile=1", result.stdout)
+        self.assertNotIn("ckpt=1", result.stdout)
+        self.assertNotIn("vpanel=1", result.stdout)
+
     def test_mnn_failure_is_not_success(self):
         self.prepare_mnn("exit 7")
         result = self.run_workload("mnn-smoke")

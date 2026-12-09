@@ -14,6 +14,42 @@
 # large matmul, panel probe, FlashAttention sweep/ckpt variants) and their
 # local test switches.  Whole-K BF16 is the fixed AME path now.
 
+configure_llama_env()
+{
+  unset GGML_AME_BF16_PROFILE GGML_AME_BF16_PROGRESS GGML_AME_CKPT_ON_SHAPE \
+    GGML_AME_LOG GGML_AME_PROFILE GGML_AME_PANEL_LOG \
+    GGML_AME_PANEL_PROGRESS_LOG GGML_AME_TILE_PROGRESS_LOG \
+    GGML_XSAI_OP_PROFILE \
+    GGML_AME_CKPT_TILE GGML_AME_ASYNC_BATCH GGML_AME_ASYNC_REG_PAIRS \
+    GGML_AME_WHOLE_K_OUTPUT_PIPELINE GGML_AME_WHOLE_K_ACC_PIPELINE \
+    GGML_AME_WHOLE_K_VECTOR_AMAX GGML_AME_TRANSPOSED_C_EPILOGUE \
+    GGML_AME_DISABLE_PACKED_A_TILES GGML_AME_SKIP_TILE_B_ZERO \
+    GGML_AME_SKIP_TILE_C_ZERO GGML_AME_WHOLE_K_STATIC_SX GGML_AME_Q8_K32 \
+    GGML_AME_MX_CONFIG GGML_AME_MXFP4 GGML_AME_MXFP8 \
+    GGML_AME_MXFP8_FORMAT GGML_AME_MXFP4_K64 GGML_AME_MXFP4_LINE_PITCH \
+    GGML_AME_MXFP4_REUSE_ACTIVATION GGML_AME_RMSNORM_MXFP4 \
+    GGML_AME_SWIGLU_MXFP4 GGML_XSAI_FLASH_DIRECT_PANEL \
+    GGML_XSAI_VPANEL_DIRECT GGML_XSAI_VPANEL_LOG \
+    GGML_XSAI_FLASH_AME_LOG GGML_XSAI_REUSE_TRACE \
+    GGML_XSAI_OP_PROFILE_DETAIL GGML_XSAI_OP_PROGRESS_LOG
+
+  export GGML_AME_LOG="${XSAI_DEBUG:-0}"
+  export GGML_AME_PACKED_Q8=1
+  export GGML_AME_USE_PACKED_B_PANEL=1
+  export GGML_AME_WHOLE_K_Q8=1
+  export GGML_AME_WHOLE_K_FUSED_EPILOGUE=1
+  export GGML_AME_F16_BF16=1
+  export GGML_AME_F16_BF16_REQUIRE_AME_BUFFER=1
+  export GGML_AME_WHOLE_K_BF16=1
+  export GGML_AME_BF16_REG_PAIRS=2
+  export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
+
+  if [ "${XSAI_DEBUG:-0}" = 1 ]; then
+    export GGML_AME_PROFILE=1
+    export GGML_XSAI_OP_PROFILE=1
+  fi
+}
+
 run_and_capture()
 {
   if run_workload_cmd "$@"; then
@@ -25,6 +61,7 @@ run_and_capture()
 
 run_llama_bench()
 {
+  configure_llama_env
   run_workload_cmd /bin/llama-bench \
     -m "$LLAMA_MODEL" \
     -t 1 -p 512 -n 0 \
@@ -33,30 +70,22 @@ run_llama_bench()
 
 run_llama_simple()
 {
-  export GGML_AME_LOG=0
-  export GGML_AME_PACKED_Q8=1
+  configure_llama_env
   run_workload_cmd /bin/llama-simple-xsai -m "$LLAMA_MODEL" "$LLAMA_PROMPT"
 }
 
 run_llama_xsai()
 {
+  configure_llama_env
   run_workload_cmd /bin/llama-xsai --model "$LLAMA_MODEL" --prompt "$LLAMA_PROMPT"
 }
 
 run_llama_test_backend_ops()
 {
-  if [ "${XSAI_LLAMA_TEST_BACKEND_OPS:-1}" = 0 ]; then
-    echo "[xsai-workload] test-backend-ops disabled"
-    return 0
-  fi
+  configure_llama_env
 
   echo "[xsai-workload] test-backend-ops AME MUL_MAT Q8_0/F32"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_PACKED_Q8=1
-    export GGML_AME_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
-    export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
     run_workload_cmd /bin/test-backend-ops \
       test -o MUL_MAT --buft RISCV_AME \
       -p 'type_a=q8_0,type_b=f32,m=(288|768),n=128,k=(288|768),bs=\[1,1\],nr=\[1,1\]'
@@ -64,10 +93,6 @@ run_llama_test_backend_ops()
 
   echo "[xsai-workload] test-backend-ops CPU SOFT_MAX F16 mask"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_PACKED_Q8=1
-    export GGML_AME_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
     run_workload_cmd /bin/test-backend-ops \
       test -b CPU -o SOFT_MAX \
       -p 'type=f32,ne=\[32,2,32,1\],mask=1,sinks=0,m_prec=f16,nr23=\[1,1\],scale=0.100000,max_bias=0.000000,inplace=0'
@@ -76,15 +101,6 @@ run_llama_test_backend_ops()
   # BF16 whole-K correctness: fixed path, no longer behind a gate.
   echo "[xsai-workload] test-backend-ops AME BF16 whole-K"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_F16_BF16=1
-    export GGML_AME_F16_BF16_REQUIRE_AME_BUFFER=1
-    export GGML_AME_WHOLE_K_BF16=1
-    export GGML_AME_BF16_REG_PAIRS=2
-    export GGML_AME_PROFILE=0
-    export GGML_AME_BF16_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
-    export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
     export XSAI_TEST_BACKEND_OPS_PRINT_ERROR=1
     for shape_filter in \
       'type_a=bf16,type_b=f32,m=128,n=128,k=256,bs=\[1,1\],nr=\[1,1\]' \
@@ -100,6 +116,7 @@ run_llama_test_backend_ops()
 
 run_llama_bf16_test_ops()
 {
+  configure_llama_env
   echo "[xsai-workload] BF16_TESTS_BEGIN"
 
   if [ ! -x /bin/test-backend-ops ]; then
@@ -109,8 +126,6 @@ run_llama_bf16_test_ops()
 
   echo "[xsai-workload] BF16 CPY bf16 -> f32/bf16"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
     run_workload_cmd /bin/test-backend-ops \
       test -b CPU -o CPY \
       -p 'type_src=bf16,type_dst=(f32|bf16),ne=\[256,4,4,4\],permute_src=\[0,0,0,0\],permute_dst=\[0,0,0,0\],_src_transpose=0'
@@ -122,10 +137,6 @@ run_llama_bf16_test_ops()
 
   echo "[xsai-workload] BF16 MUL_MAT 64x64x32"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
-    export GGML_AME_WHOLE_K_BF16=1
-    export GGML_AME_BF16_REG_PAIRS=2
     run_workload_cmd /bin/test-backend-ops \
       test -b CPU --buft RISCV_AME -o MUL_MAT \
       -p 'type_a=bf16,type_b=(f32|bf16),m=64,n=64,k=32,bs=\[1,1\],nr=\[1,1\]'
@@ -137,8 +148,6 @@ run_llama_bf16_test_ops()
 
   echo "[xsai-workload] SOFT_MAX regression 32x2x32"
   (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
     run_workload_cmd /bin/test-backend-ops \
       test -b CPU -o SOFT_MAX \
       -p 'type=f32,ne=\[32,2,32,1\],mask=1,sinks=0,m_prec=f16,nr23=\[1,1\],scale=0.100000,max_bias=0.000000,inplace=0'
@@ -153,28 +162,22 @@ run_llama_bf16_test_ops()
 
 run_llama_fake_bench_suite()
 {
+  configure_llama_env
   status=0
-  # Keep the benchmark focused on the requested prefill/decode shapes.
-  # Set XSAI_LLAMA_FAKE_BENCH_ESTIMATE_LAYERS=0 to execute every model layer.
-  bench_prompt="${XSAI_LLAMA_FAKE_BENCH_P:-128}"
-  bench_decode="${XSAI_LLAMA_FAKE_BENCH_N:-0}"
-  bench_repetitions="${XSAI_LLAMA_FAKE_BENCH_R:-1}"
-  bench_warmup="${XSAI_LLAMA_FAKE_BENCH_WARMUP:-0}"
-  bench_estimate_layers="${XSAI_LLAMA_FAKE_BENCH_ESTIMATE_LAYERS:-1}"
-  bench_fa="${XSAI_LLAMA_FAKE_BENCH_FA:-0}"
-  bench_type_k="${XSAI_LLAMA_FAKE_BENCH_TYPE_K:-f16}"
-  bench_type_v="${XSAI_LLAMA_FAKE_BENCH_TYPE_V:-f16}"
-  bench_args="-t 1 -p $bench_prompt -n $bench_decode -r $bench_repetitions -fa $bench_fa -ctk $bench_type_k -ctv $bench_type_v"
-  if [ "$bench_warmup" = 0 ]; then
+  bench_args="-t ${XSAI_BENCH_THREADS:-1} -p ${XSAI_BENCH_PROMPT:-128}"
+  bench_args="$bench_args -n ${XSAI_BENCH_DECODE:-0} -r ${XSAI_BENCH_REPEATS:-1}"
+  bench_args="$bench_args -fa ${XSAI_BENCH_FA:-0}"
+  bench_args="$bench_args -ctk ${XSAI_BENCH_TYPE_K:-f16} -ctv ${XSAI_BENCH_TYPE_V:-f16}"
+  if [ "${XSAI_BENCH_WARMUP:-0}" = 0 ]; then
     bench_args="$bench_args --no-warmup"
   fi
-  if [ "$bench_estimate_layers" != 0 ]; then
-    bench_args="$bench_args --estimate-layers $bench_estimate_layers"
+  if [ "${XSAI_BENCH_LAYERS:-1}" != 0 ]; then
+    bench_args="$bench_args --estimate-layers ${XSAI_BENCH_LAYERS:-1}"
   fi
 
-  echo "[xsai-workload] llama-bench attention fa=$bench_fa type_k=$bench_type_k type_v=$bench_type_v"
+  echo "[xsai-workload] llama-bench attention fa=${XSAI_BENCH_FA:-0} type_k=${XSAI_BENCH_TYPE_K:-f16} type_v=${XSAI_BENCH_TYPE_V:-f16}"
 
-  if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
+  if [ "${XSAI_DEBUG:-0}" = 1 ]; then
     set -x
   fi
 
@@ -182,7 +185,7 @@ run_llama_fake_bench_suite()
     :
   else
     rc=$?
-    if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
+    if [ "${XSAI_DEBUG:-0}" = 1 ]; then
       set +x
     fi
     return "$rc"
@@ -190,21 +193,14 @@ run_llama_fake_bench_suite()
 
   models="/root/stories15M-q8_0.gguf.om
 /root/llama3.2_1b_q8.gguf.om"
-  if [ -n "${XSAI_LLAMA_FAKE_BENCH_MODELS:-}" ]; then
-    models="$XSAI_LLAMA_FAKE_BENCH_MODELS"
+  if [ -n "${XSAI_BENCH_MODELS:-}" ]; then
+    models="$XSAI_BENCH_MODELS"
   fi
 
   for model in $models
   do
     echo "[xsai-workload] llama-bench AME profile: $model"
-    if (
-      export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-      export GGML_AME_PACKED_Q8=1
-      export GGML_AME_PROFILE=1
-      export GGML_XSAI_OP_PROFILE=1
-      export LLAMA_BENCH_PRINT_LAYERS_01=0
-      run_workload_cmd /bin/llama-bench --fake-like "$model" $bench_args
-    ); then
+    if run_workload_cmd /bin/llama-bench --fake-like "$model" $bench_args; then
       :
     else
       rc=$?
@@ -214,7 +210,7 @@ run_llama_fake_bench_suite()
     fi
   done
 
-  if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
+  if [ "${XSAI_DEBUG:-0}" = 1 ]; then
     set +x
   fi
 
