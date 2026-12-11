@@ -280,6 +280,33 @@ The default model preset is `stories15M`. With quantization left on, the file is
 binary. It prints prefill and decode cycles on stderr. The xsai ggml backend,
 when linked, prints one route report after the run.
 
+### Rootfs fake-like benchmark overrides
+
+The `XSAI_BENCH_*` make variables affect only
+`XSAI_WORKLOAD=llama-fake-bench-suite`. The rootfs Makefile writes them to
+`/etc/xsai-init.conf`; `rootfsimg/xsai-workloads.sh` consumes them when building
+the `llama-bench --fake-like` command. They do not change the direct
+`llama-bench`, `llama-simple-xsai`, or `llama-xsai` workloads.
+
+| Variable | Default | Consumer |
+|---|---:|---|
+| `XSAI_BENCH_MODELS` | empty | Overrides the two built-in model list with a whitespace-separated list of `.gguf.om` paths. |
+| `XSAI_BENCH_PROMPT` | `128` | Passed as `-p`. |
+| `XSAI_BENCH_DECODE` | `0` | Passed as `-n`. |
+| `XSAI_BENCH_REPEATS` | `1` | Passed as `-r`. |
+| `XSAI_BENCH_WARMUP` | `0` | `0` adds `--no-warmup`; any other value leaves normal warmup enabled. |
+| `XSAI_BENCH_LAYERS` | `1` | Nonzero values add `--estimate-layers VALUE`; `0` omits the option. |
+| `XSAI_BENCH_FA` | `0` | Passed as `-fa`. |
+| `XSAI_BENCH_TYPE_K` | `f16` | Passed as `-ctk`. |
+| `XSAI_BENCH_TYPE_V` | `f16` | Passed as `-ctv`. |
+| `XSAI_BENCH_THREADS` | `1` | Passed as `-t`. |
+
+Run the host-side rootfs contract tests with:
+
+```bash
+make test
+```
+
 The backend uses typed configuration. Q8, BF16, and FlashAttention routing are
 enabled by default; an embedding application may pass an
 `xsai_backend_config_t` to `xsai_backend_config_set()` before creating its

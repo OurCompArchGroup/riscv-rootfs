@@ -42,7 +42,7 @@ XSAI_BENCH_TYPE_K ?= f16
 XSAI_BENCH_TYPE_V ?= f16
 XSAI_BENCH_THREADS ?= 1
 
-.PHONY: rootfsimg xsai-init-config verify-manifest $(APPS_DIR) clean
+.PHONY: rootfsimg xsai-init-config verify-manifest test $(APPS_DIR) clean
 
 rootfsimg: xsai-init-config $(APPS_DIR)
 
@@ -50,6 +50,11 @@ rootfsimg: xsai-init-config $(APPS_DIR)
 ROOTFS_MANIFESTS ?= rootfsimg/initramfs-disk-xsai.txt
 verify-manifest:
 	RISCV_ROOTFS_HOME="$(CURDIR)" python3 rootfsimg/check-manifest.py $(ROOTFS_MANIFESTS)
+
+test:
+	sh -n rootfsimg/xsai-workloads.sh rootfsimg/init-disk-xsai.sh rootfsimg/xsai-init-common.sh apps/llama.cpp/llama-xsai.sh
+	python3 rootfsimg/tests/test-ai-workloads.py
+	python3 rootfsimg/tests/test-ai-manifests.py
 
 xsai-init-config:
 	@mkdir -p rootfsimg/build

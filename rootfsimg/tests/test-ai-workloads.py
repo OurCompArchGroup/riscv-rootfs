@@ -2,6 +2,7 @@
 """Exercise workload exit propagation in a host-only fixture filesystem."""
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from pathlib import Path
 
 WORKLOADS = Path(__file__).resolve().parents[1] / "xsai-workloads.sh"
 LLAMA_WRAPPER = Path(__file__).resolve().parents[2] / "apps/llama.cpp/llama-xsai.sh"
+ROOTFS_MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
+BENCHMARKS_DOC = Path(__file__).resolve().parents[2] / "apps/llama.cpp/BENCHMARKS.md"
 
 
 class AiWorkloadTests(unittest.TestCase):
@@ -63,6 +66,85 @@ class AiWorkloadTests(unittest.TestCase):
                 "--q8",
             ):
                 self.assertNotIn(forbidden, source, f"{forbidden} in {path}")
+
+    def test_xsai_bench_knobs_have_generation_consumer_and_docs(self):
+        makefile = ROOTFS_MAKEFILE.read_text()
+        declared = set(re.findall(r"^(XSAI_BENCH_[A-Z0-9_]+)\s*\?=", makefile, re.M))
+        generated = set(re.findall(r'printf "(XSAI_BENCH_[A-Z0-9_]+)=', makefile))
+        consumed = set(
+            re.findall(r"\$\{(XSAI_BENCH_[A-Z0-9_]+)", WORKLOADS.read_text())
+        )
+        documented = set(re.findall(r"(XSAI_BENCH_[A-Z0-9_]+)", BENCHMARKS_DOC.read_text()))
+
+        self.assertEqual(
+            declared,
+            {
+                "XSAI_BENCH_MODELS",
+                "XSAI_BENCH_PROMPT",
+                "XSAI_BENCH_DECODE",
+                "XSAI_BENCH_REPEATS",
+                "XSAI_BENCH_WARMUP",
+                "XSAI_BENCH_LAYERS",
+                "XSAI_BENCH_FA",
+                "XSAI_BENCH_TYPE_K",
+                "XSAI_BENCH_TYPE_V",
+                "XSAI_BENCH_THREADS",
+            },
+        )
+        self.assertEqual(generated, declared)
+        self.assertEqual(consumed, declared)
+        self.assertEqual(documented, declared)
+
+    def test_fake_bench_knobs_shape_the_llama_bench_command(self):
+        self.binary("test-backend-ops", "exit 0")
+        capture = self.scratch / "llama-bench-args"
+        self.binary(
+            "llama-bench",
+            'printf "%s\\n" "$*" >> "$BENCH_CAPTURE"',
+        )
+        custom_model = self.models / "custom.gguf.om"
+        result = self.run_workload(
+            "llama-fake-bench-suite",
+            BENCH_CAPTURE=str(capture),
+            XSAI_BENCH_MODELS=str(custom_model),
+            XSAI_BENCH_THREADS="3",
+            XSAI_BENCH_PROMPT="257",
+            XSAI_BENCH_DECODE="33",
+            XSAI_BENCH_REPEATS="9",
+            XSAI_BENCH_WARMUP="0",
+            XSAI_BENCH_LAYERS="2",
+            XSAI_BENCH_FA="1",
+            XSAI_BENCH_TYPE_K="q8_0",
+            XSAI_BENCH_TYPE_V="q8_0",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = capture.read_text().strip()
+        self.assertIn(f"--fake-like {custom_model}", command)
+        for fragment in (
+            "-t 3",
+            "-p 257",
+            "-n 33",
+            "-r 9",
+            "-fa 1",
+            "-ctk q8_0",
+            "-ctv q8_0",
+            "--no-warmup",
+            "--estimate-layers 2",
+        ):
+            self.assertIn(fragment, command)
+
+        capture.unlink()
+        result = self.run_workload(
+            "llama-fake-bench-suite",
+            BENCH_CAPTURE=str(capture),
+            XSAI_BENCH_MODELS=str(custom_model),
+            XSAI_BENCH_WARMUP="1",
+            XSAI_BENCH_LAYERS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = capture.read_text().strip()
+        self.assertNotIn("--no-warmup", command)
+        self.assertNotIn("--estimate-layers", command)
 
     def test_mnn_failure_is_not_success(self):
         self.prepare_mnn("exit 7")
