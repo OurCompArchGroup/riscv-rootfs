@@ -17,6 +17,7 @@ run_llama_bench()
 
 run_llama_stories15m_q8()
 {
+  export_llama_ame_config
   export CHECKPOINT_HERE_BEFORE GOOD_TRAP_BEFORE
   export LLAMA_BENCH_CKPT_BEFORE_FIRST_DECODE=1
 
