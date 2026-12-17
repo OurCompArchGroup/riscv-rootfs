@@ -15,6 +15,27 @@ run_llama_bench()
     --no-warmup --estimate-layers 1
 }
 
+run_llama_stories15m_q8()
+{
+  export_llama_ame_config
+  export CHECKPOINT_HERE_BEFORE GOOD_TRAP_BEFORE
+  export LLAMA_BENCH_CKPT_BEFORE_FIRST_DECODE=1
+
+  # Use real Q8 weights. The AME Q8 path needs >=64 prompt tokens.
+  # The ROI marker lets NEMU checkpoint after loading, before the first decode.
+  set -- \
+    -m "$LLAMA_MODEL" \
+    -t 1 -p "${LLAMA_P:-128}" -n "${LLAMA_N:-0}" -r "${LLAMA_R:-1}" \
+    -fa "${LLAMA_FA:-1}" -ctk "${LLAMA_TYPE_K:-q8_0}" -ctv "${LLAMA_TYPE_V:-q8_0}"
+  if [ "${LLAMA_WARMUP:-0}" = 0 ]; then
+    set -- "$@" --no-warmup
+  fi
+  if [ "${LLAMA_ESTIMATE_LAYERS:-0}" = 1 ]; then
+    set -- "$@" --estimate-layers 1
+  fi
+  run_workload_cmd /bin/llama-bench "$@"
+}
+
 run_llama_simple()
 {
   run_workload_cmd /bin/llama-simple-xsai -m "$LLAMA_MODEL" "$LLAMA_PROMPT"
@@ -175,6 +196,14 @@ run_selected_workload()
     llama-bench)
       log "launching llama-bench"
       if run_llama_bench; then
+        WORKLOAD_STATUS=0
+      else
+        WORKLOAD_STATUS=$?
+      fi
+      ;;
+    stories15m-q8)
+      log "launching stories15M Q8 prefill with real weights (${LLAMA_P:-128} tokens)"
+      if run_llama_stories15m_q8; then
         WORKLOAD_STATUS=0
       else
         WORKLOAD_STATUS=$?
