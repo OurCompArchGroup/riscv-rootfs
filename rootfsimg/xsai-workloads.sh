@@ -1,18 +1,19 @@
 # XSAI guest workload dispatcher (slim).
 #
 # Stable workloads:
-#   test-backend-ops       AME correctness gate: Q8_0 MUL_MAT, CPU softmax,
-#                          BF16 whole-K MUL_MAT (fixed path, always on).
-#   llama-bf16-test-ops    small BF16 smoke: CPY, 64x64x32 MUL_MAT, softmax.
-#   llama-fake-bench-suite default ci workload: gate + fake-like llama-bench.
-#   llama-bench / llama-simple(-xsai) / llama-xsai
+#   test-backend-ops       XSAI MUL_MAT gate when GGML_XSAI=ON; CPU smoke when OFF.
+#   llama-bench            real model PP256/TG0 benchmark; asserts XSAI when ON.
+#   llama-simple(-xsai) / llama-xsai
 #   mnn-smoke / ncnn-smoke (opt-in app + additive manifest)
 #   hello_xsai / gemm_precomp / pmu_test
-#
-# Removed 2026-09-01: one-off experiment harnesses (BF16 whole-K/TR sweeps,
-# Q8 output-pipeline preflights, F16-via-BF16 batch probe, 15M infer, AME
-# large matmul, panel probe, FlashAttention sweep/ckpt variants) and their
-# local test switches.  Whole-K BF16 is the fixed AME path now.
+
+xsai_accelerator_enabled()
+{
+  case "${GGML_XSAI:-OFF}" in
+    ON|on|1|true|TRUE|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 run_and_capture()
 {
@@ -23,18 +24,100 @@ run_and_capture()
   fi
 }
 
+run_captured()
+{
+  captured=$1
+  shift
+  if run_workload_cmd "$@" >"$captured" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  cat "$captured"
+  return "$rc"
+}
+
+llama_bench_output_ok()
+{
+  awk -F'|' -v backend="$2" '
+    BEGIN { found = 0 }
+    {
+      if ($0 !~ /^\|/) next
+      be = $5
+      gsub(/^[ \t]+|[ \t]+$/, "", be)
+      test_column = ""
+      for (i = 1; i <= NF; ++i) {
+        cell = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        if (cell == "pp256") test_column = cell
+      }
+      if (be == backend && test_column == "pp256") found = 1
+    }
+    END { exit !found }
+  ' "$1"
+}
+
+backend_ops_output_ok()
+{
+  awk -v backend="$2" '
+    BEGIN {
+      esc = sprintf("%c", 27)
+      backend_ok = 0
+      tests_ok = 0
+    }
+    {
+      line = $0
+      gsub(esc "\\[[0-9;]*m", "", line)
+      if (line == "  Backend " backend ": OK") backend_ok = 1
+      if (line ~ /^  [0-9]+\/[0-9]+ tests passed$/) {
+        split($1, counts, "/")
+        if (counts[1] + 0 > 0 && counts[1] + 0 == counts[2] + 0) tests_ok = 1
+      }
+    }
+    END { exit !(backend_ok && tests_ok) }
+  ' "$1"
+}
+
 run_llama_bench()
 {
-  run_workload_cmd /bin/llama-bench \
+  if [ ! -f "$LLAMA_MODEL" ]; then
+    echo "[xsai-workload] LLAMA_BENCH_FAIL missing model $LLAMA_MODEL"
+    return 1
+  fi
+
+  backend=CPU
+  set -- /bin/llama-bench \
     -m "$LLAMA_MODEL" \
-    -t 1 -p 512 -n 0 \
-    --no-warmup --estimate-layers 1
+    -t 1 -p 256 -n 0 -r 1 --no-warmup
+  if xsai_accelerator_enabled; then
+    backend=XSAI
+    set -- "$@" -dev XSAI
+  fi
+
+  capture=$(mktemp /tmp/xsai-workload.XXXXXX) || return 1
+  echo "[xsai-workload] llama-bench backend=$backend test=pp256 mode=real"
+  if run_captured "$capture" "$@"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$capture"
+    echo "[xsai-workload] LLAMA_BENCH_FAIL backend=$backend rc=$rc"
+    return "$rc"
+  fi
+
+  if ! llama_bench_output_ok "$capture" "$backend"; then
+    rm -f "$capture"
+    echo "[xsai-workload] LLAMA_BENCH_FAIL expected backend=$backend test=pp256"
+    return 1
+  fi
+  rm -f "$capture"
+  echo "[xsai-workload] LLAMA_BENCH_PASS backend=$backend test=pp256"
 }
 
 run_llama_simple()
 {
-  export GGML_AME_LOG=0
-  export GGML_AME_PACKED_Q8=1
   run_workload_cmd /bin/llama-simple-xsai -m "$LLAMA_MODEL" "$LLAMA_PROMPT"
 }
 
@@ -45,180 +128,33 @@ run_llama_xsai()
 
 run_llama_test_backend_ops()
 {
-  if [ "${XSAI_LLAMA_TEST_BACKEND_OPS:-1}" = 0 ]; then
-    echo "[xsai-workload] test-backend-ops disabled"
-    return 0
+  backend=CPU
+  filter='type_a=bf16,type_b=f32,m=64,n=64,k=32,bs=\[1,1\],nr=\[1,1\]'
+  if xsai_accelerator_enabled; then
+    backend=XSAI
+    filter='type_a=(mxfp4|bf16|q8_0),type_b=f32,m=(64|128|256|288),n=(64|128),k=(32|64|128|256|288),bs=\[1,1\],nr=\[1,1\]'
   fi
 
-  echo "[xsai-workload] test-backend-ops AME MUL_MAT Q8_0/F32"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_PACKED_Q8=1
-    export GGML_AME_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
-    export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
-    run_workload_cmd /bin/test-backend-ops \
-      test -o MUL_MAT --buft RISCV_AME \
-      -p 'type_a=q8_0,type_b=f32,m=(288|768),n=128,k=(288|768),bs=\[1,1\],nr=\[1,1\]'
-  ) || return $?
-
-  echo "[xsai-workload] test-backend-ops CPU SOFT_MAX F16 mask"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_PACKED_Q8=1
-    export GGML_AME_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
-    run_workload_cmd /bin/test-backend-ops \
-      test -b CPU -o SOFT_MAX \
-      -p 'type=f32,ne=\[32,2,32,1\],mask=1,sinks=0,m_prec=f16,nr23=\[1,1\],scale=0.100000,max_bias=0.000000,inplace=0'
-  ) || return $?
-
-  # BF16 whole-K correctness: fixed path, no longer behind a gate.
-  echo "[xsai-workload] test-backend-ops AME BF16 whole-K"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_AME_F16_BF16=1
-    export GGML_AME_F16_BF16_REQUIRE_AME_BUFFER=1
-    export GGML_AME_WHOLE_K_BF16=1
-    export GGML_AME_BF16_REG_PAIRS=2
-    export GGML_AME_PROFILE=0
-    export GGML_AME_BF16_PROFILE=0
-    export GGML_XSAI_OP_PROFILE=0
-    export XSAI_TEST_BACKEND_OPS_NEMU_SIGNAL=0
-    export XSAI_TEST_BACKEND_OPS_PRINT_ERROR=1
-    for shape_filter in \
-      'type_a=bf16,type_b=f32,m=128,n=128,k=256,bs=\[1,1\],nr=\[1,1\]' \
-      'type_a=bf16,type_b=f32,m=256,n=128,k=128,bs=\[1,1\],nr=\[1,1\]' \
-      'type_a=f16,type_b=f32,m=256,n=128,k=128,bs=\[2,1\],nr=\[8,1\],per=\[0,2,1,3\]'
-    do
-      echo "[xsai-workload] BF16_WHOLE_K_CORRECTNESS shape=$shape_filter"
-      run_workload_cmd /bin/test-backend-ops \
-        test -b CPU --buft RISCV_AME -o MUL_MAT -p "$shape_filter" || exit $?
-    done
-  ) || return $?
-}
-
-run_llama_bf16_test_ops()
-{
-  echo "[xsai-workload] BF16_TESTS_BEGIN"
-
-  if [ ! -x /bin/test-backend-ops ]; then
-    echo "[xsai-workload] BF16_TESTS_FAIL missing /bin/test-backend-ops"
-    return 127
-  fi
-
-  echo "[xsai-workload] BF16 CPY bf16 -> f32/bf16"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
-    run_workload_cmd /bin/test-backend-ops \
-      test -b CPU -o CPY \
-      -p 'type_src=bf16,type_dst=(f32|bf16),ne=\[256,4,4,4\],permute_src=\[0,0,0,0\],permute_dst=\[0,0,0,0\],_src_transpose=0'
-  ) || {
-    rc=$?
-    echo "[xsai-workload] BF16_TESTS_FAIL stage=CPY rc=$rc"
-    return "$rc"
-  }
-
-  echo "[xsai-workload] BF16 MUL_MAT 64x64x32"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
-    export GGML_AME_WHOLE_K_BF16=1
-    export GGML_AME_BF16_REG_PAIRS=2
-    run_workload_cmd /bin/test-backend-ops \
-      test -b CPU --buft RISCV_AME -o MUL_MAT \
-      -p 'type_a=bf16,type_b=(f32|bf16),m=64,n=64,k=32,bs=\[1,1\],nr=\[1,1\]'
-  ) || {
-    rc=$?
-    echo "[xsai-workload] BF16_TESTS_FAIL stage=MUL_MAT rc=$rc"
-    return "$rc"
-  }
-
-  echo "[xsai-workload] SOFT_MAX regression 32x2x32"
-  (
-    export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-    export GGML_XSAI_OP_PROFILE=0
-    run_workload_cmd /bin/test-backend-ops \
-      test -b CPU -o SOFT_MAX \
-      -p 'type=f32,ne=\[32,2,32,1\],mask=1,sinks=0,m_prec=f16,nr23=\[1,1\],scale=0.100000,max_bias=0.000000,inplace=0'
-  ) || {
-    rc=$?
-    echo "[xsai-workload] BF16_TESTS_FAIL stage=SOFT_MAX rc=$rc"
-    return "$rc"
-  }
-
-  echo "[xsai-workload] BF16_TESTS_PASS"
-}
-
-run_llama_fake_bench_suite()
-{
-  status=0
-  # Keep the benchmark focused on the requested prefill/decode shapes.
-  # Set XSAI_LLAMA_FAKE_BENCH_ESTIMATE_LAYERS=0 to execute every model layer.
-  bench_prompt="${XSAI_LLAMA_FAKE_BENCH_P:-128}"
-  bench_decode="${XSAI_LLAMA_FAKE_BENCH_N:-0}"
-  bench_repetitions="${XSAI_LLAMA_FAKE_BENCH_R:-1}"
-  bench_warmup="${XSAI_LLAMA_FAKE_BENCH_WARMUP:-0}"
-  bench_estimate_layers="${XSAI_LLAMA_FAKE_BENCH_ESTIMATE_LAYERS:-1}"
-  bench_fa="${XSAI_LLAMA_FAKE_BENCH_FA:-0}"
-  bench_type_k="${XSAI_LLAMA_FAKE_BENCH_TYPE_K:-f16}"
-  bench_type_v="${XSAI_LLAMA_FAKE_BENCH_TYPE_V:-f16}"
-  bench_args="-t 1 -p $bench_prompt -n $bench_decode -r $bench_repetitions -fa $bench_fa -ctk $bench_type_k -ctv $bench_type_v"
-  if [ "$bench_warmup" = 0 ]; then
-    bench_args="$bench_args --no-warmup"
-  fi
-  if [ "$bench_estimate_layers" != 0 ]; then
-    bench_args="$bench_args --estimate-layers $bench_estimate_layers"
-  fi
-
-  echo "[xsai-workload] llama-bench attention fa=$bench_fa type_k=$bench_type_k type_v=$bench_type_v"
-
-  if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
-    set -x
-  fi
-
-  if run_llama_test_backend_ops; then
-    :
+  capture=$(mktemp /tmp/xsai-workload.XXXXXX) || return 1
+  echo "[xsai-workload] test-backend-ops backend=$backend MUL_MAT"
+  if run_captured "$capture" /bin/test-backend-ops \
+      test -b "$backend" -o MUL_MAT -p "$filter"; then
+    rc=0
   else
     rc=$?
-    if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
-      set +x
-    fi
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$capture"
+    echo "[xsai-workload] TEST_BACKEND_OPS_FAIL backend=$backend rc=$rc"
     return "$rc"
   fi
-
-  models="/root/stories15M-q8_0.gguf.om
-/root/llama3.2_1b_q8.gguf.om"
-  if [ -n "${XSAI_LLAMA_FAKE_BENCH_MODELS:-}" ]; then
-    models="$XSAI_LLAMA_FAKE_BENCH_MODELS"
+  if ! backend_ops_output_ok "$capture" "$backend"; then
+    rm -f "$capture"
+    echo "[xsai-workload] TEST_BACKEND_OPS_FAIL backend=$backend"
+    return 1
   fi
-
-  for model in $models
-  do
-    echo "[xsai-workload] llama-bench AME profile: $model"
-    if (
-      export GGML_AME_LOG="${GGML_AME_LOG:-0}"
-      export GGML_AME_PACKED_Q8=1
-      export GGML_AME_PROFILE=1
-      export GGML_XSAI_OP_PROFILE=1
-      export LLAMA_BENCH_PRINT_LAYERS_01=0
-      run_workload_cmd /bin/llama-bench --fake-like "$model" $bench_args
-    ); then
-      :
-    else
-      rc=$?
-      if [ "$status" = 0 ]; then
-        status=$rc
-      fi
-    fi
-  done
-
-  if [ "${TRACE_WORKLOAD:-1}" = 1 ]; then
-    set +x
-  fi
-
-  return "$status"
+  rm -f "$capture"
+  echo "[xsai-workload] TEST_BACKEND_OPS_PASS backend=$backend"
 }
 
 run_mnn_smoke()
@@ -329,25 +265,9 @@ run_selected_workload()
         WORKLOAD_STATUS=$?
       fi
       ;;
-    llama-bf16-test-ops)
-      log "launching llama BF16 test-backend-ops"
-      if run_llama_bf16_test_ops; then
-        WORKLOAD_STATUS=0
-      else
-        WORKLOAD_STATUS=$?
-      fi
-      ;;
     llama-bench)
       log "launching llama-bench"
       if run_llama_bench; then
-        WORKLOAD_STATUS=0
-      else
-        WORKLOAD_STATUS=$?
-      fi
-      ;;
-    llama-fake-bench-suite)
-      log "launching llama fake-like bench suite"
-      if run_llama_fake_bench_suite; then
         WORKLOAD_STATUS=0
       else
         WORKLOAD_STATUS=$?
