@@ -12,16 +12,19 @@ printf 'Test artifacts (retained): %s\n' "$scratch"
 # Isolate make from caller overrides and source trees. Seed local repo copies
 # while leaving canonical directories absent: implicit fallback must NOT occur.
 unset MNN_SRC MNN_HOME NCNN_SRC NCNN_HOME LLAMA_CPP_SRC LLAMA_CPP_HOME
-unset XSAI_ALLOC_SRC XSAI_ALLOC_HEADER MAKEFLAGS MFLAGS MAKEOVERRIDES
+unset GGML_XSAI XSAI_BLAS_PREFIX MAKEFLAGS MFLAGS MAKEOVERRIDES
 unset MOBILENET_V2_ONNX_URL MOBILENET_V2_ONNX_SHA256 ONNX_FILE
-unset XSAI_ENV_ROOT
+unset XSAI_ENV_ROOT XS_PROJECT_ROOT RISCV_ROOTFS_HOME ROOTFS_BUILD_DIR
 mkdir -p "$scratch/workspace/mk"
 cp "$workspace/mk/memory.mk" "$scratch/workspace/mk/"
+mkdir -p "$scratch/workspace/llvm-home/bin" "$scratch/xsai-install/lib/cmake/xsai-blas"
+touch "$scratch/workspace/llvm-home/bin/clang" "$scratch/xsai-install/lib/cmake/xsai-blas/xsai-blas-config.cmake"
+chmod +x "$scratch/workspace/llvm-home/bin/clang"
 for app in mnn ncnn llama.cpp; do
     wrapper="$scratch/workspace/firmware/riscv-rootfs/apps/$app"
     mkdir -p "$wrapper/repo"
     cp "$rootfs_dir/apps/$app/Makefile" "$wrapper/"
-    cp "$test_dir/allocator-fixture/CMakeLists.txt" "$wrapper/repo/"
+    printf 'cmake_minimum_required(VERSION 3.19)\nproject("llama.cpp" C CXX)\n' > "$wrapper/repo/CMakeLists.txt"
 done
 
 expect_failure() {
@@ -39,23 +42,31 @@ expect_failure() {
 }
 
 fake_apps="$scratch/workspace/firmware/riscv-rootfs/apps"
+fixture_mnn="$scratch/fixture/MNN"
+fixture_ncnn="$scratch/fixture/ncnn"
+mkdir -p "$fixture_mnn/source/backend/cpu/compute" "$fixture_mnn/source/backend/cpu/ame" "$fixture_ncnn"
+touch "$fixture_mnn/CMakeLists.txt" \
+    "$fixture_mnn/source/backend/cpu/compute/ame_xsa.c" \
+    "$fixture_mnn/source/backend/cpu/compute/ame_xsa.h" \
+    "$fixture_mnn/source/backend/cpu/ame/xsai_alloc.c" \
+    "$fixture_mnn/source/backend/cpu/ame/xsai_alloc.h" \
+    "$fixture_ncnn/CMakeLists.txt"
 for goal in source-ready repo; do
     expect_failure 'set MNN_SRC=' make -s -C "$fake_apps/mnn" "$goal"
-    expect_failure 'set NCNN_SRC=' make -s -C "$fake_apps/ncnn" "$goal" MNN_SRC="$workspace/software/MNN"
-    expect_failure 'set LLAMA_CPP_SRC=' make -s -C "$fake_apps/llama.cpp" "$goal" MNN_SRC="$workspace/software/MNN"
+    expect_failure 'set NCNN_SRC=' make -s -C "$fake_apps/ncnn" "$goal" MNN_SRC="$fixture_mnn"
+    expect_failure 'set LLAMA_CPP_SRC=' make -s -C "$fake_apps/llama.cpp" "$goal"
 done
 
 # Existing HOME aliases still work, SRC is authoritative when both are supplied.
-make -s -C "$fake_apps/mnn" source-ready MNN_HOME="$workspace/software/MNN"
-make -s -C "$fake_apps/mnn" source-ready MNN_HOME="$scratch/missing" MNN_SRC="$workspace/software/MNN"
-make -s -C "$fake_apps/ncnn" source-ready NCNN_HOME=repo MNN_HOME="$workspace/software/MNN"
-make -s -C "$fake_apps/ncnn" source-ready NCNN_HOME="$scratch/missing" NCNN_SRC=repo MNN_SRC="$workspace/software/MNN"
-make -s -C "$fake_apps/llama.cpp" source-ready LLAMA_CPP_HOME=repo MNN_HOME="$workspace/software/MNN"
-make -s -C "$fake_apps/llama.cpp" source-ready LLAMA_CPP_HOME="$scratch/missing" LLAMA_CPP_SRC=repo MNN_SRC="$workspace/software/MNN"
+make -s -C "$fake_apps/mnn" source-ready MNN_HOME="$fixture_mnn"
+make -s -C "$fake_apps/mnn" source-ready MNN_HOME="$scratch/missing" MNN_SRC="$fixture_mnn"
+make -s -C "$fake_apps/ncnn" source-ready NCNN_HOME="$fixture_ncnn" MNN_HOME="$fixture_mnn"
+make -s -C "$fake_apps/ncnn" source-ready NCNN_HOME="$scratch/missing" NCNN_SRC="$fixture_ncnn" MNN_SRC="$fixture_mnn"
+make -s -C "$fake_apps/llama.cpp" source-ready LLAMA_CPP_HOME=repo
+make -s -C "$fake_apps/llama.cpp" source-ready LLAMA_CPP_HOME="$scratch/missing" LLAMA_CPP_SRC=repo
 expect_failure 'requires the MNN' make -s -C "$fake_apps/ncnn" source-ready NCNN_SRC=repo MNN_SRC="$scratch/missing"
-expect_failure 'requires the MNN' make -s -C "$fake_apps/llama.cpp" source-ready LLAMA_CPP_SRC=repo MNN_SRC="$scratch/missing"
 expect_failure 'requires the MNN' make -s -C "$fake_apps/ncnn" ame-lib NCNN_SRC=repo MNN_SRC="$scratch/missing"
-expect_failure 'AME LLVM tool missing' make -s -C "$fake_apps/ncnn" ame-lib NCNN_SRC=repo MNN_SRC="$workspace/software/MNN" LLVM_HOME="$scratch/missing"
+expect_failure 'AME LLVM tool missing' make -s -C "$fake_apps/ncnn" ame-lib NCNN_SRC=repo MNN_SRC="$fixture_mnn" LLVM_HOME="$scratch/missing"
 cp "$rootfs_dir/apps/mnn/nemu-signal.c" "$fake_apps/mnn/"
 expect_failure 'RISC-V GCC not found' make -s -C "$fake_apps/mnn" "$fake_apps/mnn/build-riscv/nemu-signal" CROSS_GCC="$scratch/missing-gcc"
 
@@ -70,20 +81,68 @@ expect_failure 'supply ONNX_FILE' make -s -C "$fake_apps/mnn" model-source-ready
 # Absolute canonical default is stable even though the local repo exists.
 make -s -C "$fake_apps/llama.cpp" print-config >"$scratch/config.log"
 grep -Fxq "LLAMA_CPP_SRC=$scratch/workspace/software/llama.cpp" "$scratch/config.log"
+grep -Fxq "GGML_XSAI=OFF" "$scratch/config.log"
+grep -Fxq "XSAI_BLAS_PREFIX=$scratch/workspace/build/xsai-blas/linux/install" "$scratch/config.log"
+grep -Fxq "XSAI_BLAS_DIR=$scratch/workspace/build/xsai-blas/linux/install/lib/cmake/xsai-blas" "$scratch/config.log"
+if grep -Eq '^(MNN_SRC|XSAI_ALLOC_SRC|XSAI_ALLOC_HEADER|GGML_RV_AME)=' "$scratch/config.log"; then
+    echo "FAIL: legacy allocator or AME knobs leaked into print-config" >&2
+    exit 1
+fi
 
-allocator="$workspace/software/MNN/source/backend/cpu/ame"
-fixture="$test_dir/allocator-fixture"
-before=$(sha256sum "$fixture/ggml-cpu/xsai_alloc.c")
-cmake -S "$fixture" -B "$scratch/cmake-ok" \
-    -DCMAKE_PROJECT_INCLUDE="$app_dir/cmake/use-mnn-allocator.cmake" \
-    -DXSAI_ALLOC_SRC="$allocator/xsai_alloc.c" \
-    -DXSAI_ALLOC_HEADER="$allocator/xsai_alloc.h" >"$scratch/cmake-ok.log" 2>&1
-test "$before" = "$(sha256sum "$fixture/ggml-cpu/xsai_alloc.c")"
-expect_failure 'No ggml-cpu xsai_alloc.c source found' cmake -S "$fixture" -B "$scratch/cmake-bad" \
-    -DCMAKE_PROJECT_INCLUDE="$app_dir/cmake/use-mnn-allocator.cmake" \
-    -DXSAI_ALLOC_SRC="$allocator/xsai_alloc.c" \
-    -DXSAI_ALLOC_HEADER="$allocator/xsai_alloc.h" -DFIXTURE_MISSING_CONTRACT=ON
-expect_failure 'must name an existing absolute MNN allocator file' cmake -S "$fixture" -B "$scratch/cmake-missing" \
-    -DCMAKE_PROJECT_INCLUDE="$app_dir/cmake/use-mnn-allocator.cmake" \
-    -DXSAI_ALLOC_SRC="$scratch/missing.c" -DXSAI_ALLOC_HEADER="$allocator/xsai_alloc.h"
-printf 'PASS: source selection, aliases, dependency errors, allocator graph and no source writes\n'
+expect_failure 'GGML_XSAI must be ON or OFF' make -s -C "$fake_apps/llama.cpp" print-config GGML_XSAI=typo
+expect_failure 'lacks ggml-xsai' make -s -C "$fake_apps/llama.cpp" target-configure \
+    LLAMA_CPP_SRC=repo LLVM_HOME="$scratch/workspace/llvm-home" GGML_XSAI=ON
+mkdir -p "$fake_apps/llama.cpp/repo/ggml/src/ggml-xsai"
+touch "$fake_apps/llama.cpp/repo/ggml/src/ggml-xsai/CMakeLists.txt"
+expect_failure 'xsai-blas CMake package not found' make -s -C "$fake_apps/llama.cpp" target-configure \
+    LLAMA_CPP_SRC=repo LLVM_HOME="$scratch/workspace/llvm-home" GGML_XSAI=ON
+
+make -s -n -C "$fake_apps/llama.cpp" target-configure \
+    LLAMA_CPP_SRC=repo LLVM_HOME="$workspace/llvm-home" \
+    TARGET_BUILD_DIR="$scratch/target-off" >"$scratch/target-off.log"
+grep -Fq -- "-DGGML_XSAI=OFF" "$scratch/target-off.log"
+if grep -Fq -- "-Dxsai-blas_DIR=" "$scratch/target-off.log"; then
+    echo "FAIL: CPU-only configure requested xsai-blas" >&2
+    exit 1
+fi
+
+make -s -n -C "$fake_apps/llama.cpp" target-configure \
+    LLAMA_CPP_SRC=repo LLVM_HOME="$workspace/llvm-home" \
+    TARGET_BUILD_DIR="$scratch/target-on" GGML_XSAI=ON \
+    XSAI_BLAS_PREFIX="$scratch/xsai-install" >"$scratch/target-on.log"
+grep -Fq -- "-DGGML_XSAI=ON" "$scratch/target-on.log"
+grep -Fq -- "-Dxsai-blas_DIR=$scratch/xsai-install/lib/cmake/xsai-blas" "$scratch/target-on.log"
+
+mkdir -p "$scratch/model-source"
+printf 'model-v1\n' > "$scratch/model-source/test.gguf"
+make -s -C "$fake_apps/llama.cpp" install-model \
+    MODELS_DIR="$scratch/models" ROOTFS_BUILD_DIR="$scratch/rootfs" \
+    MODEL_PRESET=stories15M MODEL_NAME=test MODEL_QUANTIZE=0 \
+    MODEL_SOURCE_PATH="$scratch/model-source/test.gguf"
+cmp -s "$scratch/model-source/test.gguf" "$scratch/rootfs/llama-model.gguf"
+printf 'model-v2\n' > "$scratch/model-source/test.gguf"
+touch -r "$scratch/rootfs/llama-model.gguf" "$scratch/model-source/test.gguf"
+make -s -C "$fake_apps/llama.cpp" install-model \
+    MODELS_DIR="$scratch/models" ROOTFS_BUILD_DIR="$scratch/rootfs" \
+    MODEL_PRESET=stories15M MODEL_NAME=test MODEL_QUANTIZE=0 \
+    MODEL_SOURCE_PATH="$scratch/model-source/test.gguf"
+cmp -s "$scratch/model-source/test.gguf" "$scratch/rootfs/llama-model.gguf"
+
+mkdir -p "$scratch/models-identical/test" "$scratch/rootfs-identical"
+printf 'identical-path-model\n' > "$scratch/models-identical/test/test.gguf"
+make -s -C "$fake_apps/llama.cpp" install-model \
+    MODELS_DIR="$scratch/models-identical" ROOTFS_BUILD_DIR="$scratch/rootfs-identical" \
+    MODEL_PRESET=custom MODEL_KIND=gguf MODEL_NAME=test MODEL_QUANTIZE=0 \
+    MODEL_SOURCE_PATH="$scratch/models-identical/test/test.gguf"
+cmp -s "$scratch/models-identical/test/test.gguf" "$scratch/rootfs-identical/llama-model.gguf"
+
+printf 'alternate model\n' > "$scratch/model-source/other.gguf"
+for source in test other test; do
+    make -s -C "$fake_apps/llama.cpp" install-model \
+        MODELS_DIR="$scratch/models" ROOTFS_BUILD_DIR="$scratch/rootfs" \
+        MODEL_PRESET=custom MODEL_NAME=selected MODEL_QUANTIZE=0 \
+        MODEL_SOURCE_PATH="$scratch/model-source/$source.gguf"
+    cmp -s "$scratch/model-source/$source.gguf" "$scratch/rootfs/llama-model.gguf"
+done
+
+printf 'PASS: source selection, aliases, GGML_XSAI configuration and no legacy allocator hooks\n'

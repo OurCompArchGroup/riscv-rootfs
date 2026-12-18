@@ -4,8 +4,6 @@ THIS_MAKEFILE := $(abspath $(lastword $(MAKEFILE_LIST)))
 APP_DIR := $(patsubst %/,%,$(dir $(THIS_MAKEFILE)))
 XSAI_ENV_ROOT ?= $(abspath $(APP_DIR)/../../../..)
 XSAI_RESOLVE_RISCV_ENV := $(XSAI_ENV_ROOT)/scripts/resolve-riscv-env.sh
-# Memory layout (QEMU size, kernel RAM, XSAI DMA pool)
-include $(XSAI_ENV_ROOT)/mk/memory.mk
 
 XS_PROJECT_ROOT ?= $(XSAI_ENV_ROOT)
 RISCV_ROOTFS_HOME ?= $(XS_PROJECT_ROOT)/firmware/riscv-rootfs
@@ -23,19 +21,15 @@ LLAMA_CPP_DEFAULT_HOME := $(XSAI_ENV_ROOT)/software/llama.cpp
 LLAMA_CPP_SRC ?= $(or $(LLAMA_CPP_HOME),$(LLAMA_CPP_DEFAULT_HOME))
 override LLAMA_CPP_SRC := $(abspath $(LLAMA_CPP_SRC))
 override LLAMA_CPP_HOME := $(LLAMA_CPP_SRC)
-MNN_SRC ?= $(or $(MNN_HOME),$(XSAI_ENV_ROOT)/software/MNN)
-override MNN_SRC := $(abspath $(MNN_SRC))
-override MNN_HOME := $(MNN_SRC)
-# Explicit shared allocator dependency, also used by the host build.
-XSAI_ALLOC_SRC ?= $(MNN_SRC)/source/backend/cpu/ame/xsai_alloc.c
-override XSAI_ALLOC_SRC := $(abspath $(XSAI_ALLOC_SRC))
-XSAI_ALLOC_HEADER ?= $(dir $(XSAI_ALLOC_SRC))xsai_alloc.h
-override XSAI_ALLOC_HEADER := $(abspath $(XSAI_ALLOC_HEADER))
-XSAI_ALLOC_CMAKE_HOOK := $(APP_DIR)/cmake/use-mnn-allocator.cmake
-XSAI_ALLOC_CMAKE_ARGS = \
-	-DCMAKE_PROJECT_INCLUDE=$(XSAI_ALLOC_CMAKE_HOOK) \
-	-DXSAI_ALLOC_SRC:FILEPATH=$(XSAI_ALLOC_SRC) \
-	-DXSAI_ALLOC_HEADER:FILEPATH=$(XSAI_ALLOC_HEADER)
+GGML_XSAI ?= OFF
+ifneq ($(GGML_XSAI),ON)
+ifneq ($(GGML_XSAI),OFF)
+$(error GGML_XSAI must be ON or OFF)
+endif
+endif
+XSAI_BLAS_PREFIX ?= $(XS_PROJECT_ROOT)/build/xsai-blas/linux/install
+override XSAI_BLAS_PREFIX := $(abspath $(XSAI_BLAS_PREFIX))
+XSAI_BLAS_DIR := $(XSAI_BLAS_PREFIX)/lib/cmake/xsai-blas
 
 CMAKE ?= cmake
 NPROC ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
@@ -47,7 +41,7 @@ HOST_CXXFLAGS ?=
 HOST_EFFECTIVE_CFLAGS := $(strip $(HOST_CFLAGS) $(HOST_NO_CET_FLAG)) -Wno-gnu-zero-variadic-macro-arguments
 HOST_EFFECTIVE_CXXFLAGS := $(strip $(HOST_CXXFLAGS) $(HOST_NO_CET_FLAG)) -Wno-gnu-zero-variadic-macro-arguments
 QEMU_HOME ?= $(XS_PROJECT_ROOT)/qemu
-QEMU_USER_CPU_FLAGS ?= rv64,v=true,vlen=128,h=true,zvfh=true,zvfhmin=true,zvfbfmin=true,zvfbfwma=true,x-matrix=true,rlen=512,mlen=65536,melen=32
+QEMU_USER_CPU_FLAGS ?= rv64,v=true,vlen=128,h=false,zvfh=true,zvfhmin=true,x-matrix=true,rlen=512,mlen=65536,melen=32
 
 HOST_BUILD_DIR ?= $(APP_DIR)/build-host
 TARGET_BUILD_DIR ?= $(APP_DIR)/build-riscv
@@ -91,7 +85,6 @@ endif
 ifeq ($(MODEL_PRESET),qwen-coder-0.5b)
 MODEL_KIND ?= gguf
 MODEL_NAME ?= qwen-coder-0.5b
-MODEL_SOURCE_PATH ?= $(MODELS_DIR)/qwen-coder-0.5b/qwen-coder-0.5b.gguf
 MODEL_SOURCE_URL ?= $(QWEN_CODER_URL)
 MODEL_QUANTIZE ?= 0
 endif
@@ -103,6 +96,14 @@ MODEL_SOURCE_PATH ?=
 QUANT_TYPE ?= q8_0
 MODEL_QUANTIZE ?= 1
 VOCAB_MODEL ?= $(LLAMA_CPP_HOME)/models/ggml-vocab-llama-spm.gguf
+
+ifneq ($(strip $(MODEL_SOURCE_PATH)),)
+override MODEL_SOURCE_PATH := $(abspath $(MODEL_SOURCE_PATH))
+override MODEL_SOURCE_URL :=
+ifeq ($(suffix $(MODEL_SOURCE_PATH)),.gguf)
+override MODEL_KIND := gguf
+endif
+endif
 
 SUPPORTED_MODEL_KINDS := llama2c gguf
 ifneq ($(filter $(MODEL_KIND),$(SUPPORTED_MODEL_KINDS)),$(MODEL_KIND))
@@ -121,12 +122,12 @@ MODEL_READY_FILE := $(if $(MODEL_QUANTIZE_ENABLED),$(MODEL_FINAL_FILE),$(MODEL_G
 RUN_MODEL ?= $(MODEL_READY_FILE)
 RUN_PROMPT ?= Once
 RUN_ARGS ?=
-TEST_BACKEND_OPS_ARGS ?= test -o MUL_MAT --buft RISCV_AME -p 'type_a=q8_0,type_b=f32,m=(288|768),n=128,k=(288|768),bs=\[1,1\],nr=\[1,1\]'
+TEST_BACKEND ?= $(if $(filter ON,$(GGML_XSAI)),XSAI,CPU)
+TEST_BACKEND_OPS_ARGS ?= test -b $(TEST_BACKEND) -o MUL_MAT -p 'type_a=q8_0,type_b=f32,m=64,n=64,k=64,'
 
 RISCV_TRIPLE ?= riscv64-unknown-linux-gnu
 RISCV_MARCH ?= rv64gc_zba_zicbop
 RISCV_MABI ?= lp64d
-GGML_RV_AME ?= ON
 GGML_RV_ZVFBFWMA ?= OFF
 # cmake cross-compile sysroot: prefer the active env/toolchain sysroot and
 # fall back only if nothing else is available.
@@ -136,7 +137,7 @@ ifeq ($(strip $(RISCV_SYSROOT)),)
 RISCV_SYSROOT := $(RISCV_SYSROOT_RESOLVED)
 endif
 
-HOST_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
+HOST_CMAKE_ARGS = \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_C_COMPILER=$(HOST_CC) \
 	-DCMAKE_CXX_COMPILER=$(HOST_CXX) \
@@ -144,6 +145,7 @@ HOST_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
 	-DCMAKE_CXX_FLAGS="$(HOST_EFFECTIVE_CXXFLAGS)" \
 	-DGGML_CCACHE=OFF \
 	-DGGML_OPENMP=OFF \
+	-DGGML_XSAI=OFF \
 	-DLLAMA_CURL=OFF \
 	-DLLAMA_OPENSSL=OFF \
 	-DBUILD_SHARED_LIBS=OFF \
@@ -152,7 +154,7 @@ HOST_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
 	-DLLAMA_BUILD_TOOLS=ON \
 	-DLLAMA_BUILD_EXAMPLES=ON
 
-TARGET_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
+TARGET_CMAKE_ARGS = \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_C_FLAGS="-Wno-gnu-zero-variadic-macro-arguments" \
     -DCMAKE_CXX_FLAGS="-Wno-gnu-zero-variadic-macro-arguments"\
@@ -171,7 +173,7 @@ TARGET_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
 	-DLLAMA_BUILD_SERVER=OFF \
 	-DLLAMA_BUILD_TOOLS=ON \
 	-DLLAMA_BUILD_EXAMPLES=ON \
-	-DGGML_RV_AME=$(GGML_RV_AME) \
+	-DGGML_XSAI=$(GGML_XSAI) \
 	-DGGML_RV_ZFH=ON \
 	-DGGML_RV_ZVFH=ON \
 	-DGGML_RV_ZVFBFWMA=$(GGML_RV_ZVFBFWMA) \
@@ -179,31 +181,25 @@ TARGET_CMAKE_ARGS = $(XSAI_ALLOC_CMAKE_ARGS) \
 	-DCMAKE_EXE_LINKER_FLAGS="$(ROOTFS_LINKER_FLAGS)" \
 	-DRISCV_SYSROOT=$(LLAMA_RISCV_SYSROOT)
 
-# Custom allocator: route llama.cpp tensor memory into the DMA-coherent
-# reserved physical region (same region as XSAI_DIRECT_MAP_MEM_*).
-# Override LLAMA_DIRECT_MAP_MEM_SIZE for a larger pool than the XSAI default.
-# Defaults come from mk/memory.mk (included above).
-LLAMA_DIRECT_MAP_MEM_START ?= $(XSAI_DIRECT_MAP_MEM_START)
-LLAMA_DIRECT_MAP_MEM_SIZE  ?= $(XSAI_DIRECT_MAP_MEM_SIZE)
-
-ifneq ($(LLAMA_DIRECT_MAP_MEM_START),)
+ifeq ($(GGML_XSAI),ON)
 TARGET_CMAKE_ARGS += \
-	-DGGML_XSAI_ALLOC=ON \
-	-DRESERVED_PHYS_BASE_ADDR=$(LLAMA_DIRECT_MAP_MEM_START)ul \
-	-DRESERVED_MEMORY_SIZE=$(LLAMA_DIRECT_MAP_MEM_SIZE)ul
+	-Dxsai-blas_DIR=$(XSAI_BLAS_DIR)
 endif
 
 .DEFAULT_GOAL := $(TARGET_SIMPLE_BIN)
 
-.PHONY: repo source-ready xsai-alloc-sync allocator-ready host-tools riscv fetch-model convert-model quantize-model \
+.PHONY: FORCE repo source-ready host-tools riscv fetch-model convert-model quantize-model \
 	prepare-model prepare-stories15m prepare-stories110M install install-model rootfs \
 	run-user test-backend-ops-user print-config clean distclean help
 
+FORCE:
+
 help:
 	@echo "llama.cpp xsai wrapper"
-	@echo "  source-ready / repo: validate selected source and MNN allocator; no downloads"
-	@echo "  sources: LLAMA_CPP_SRC=$(LLAMA_CPP_SRC) MNN_SRC=$(MNN_SRC)"
-	@echo "  *_HOME are legacy override aliases; CMake >= 3.19 is required"
+	@echo "  source-ready / repo: validate selected llama.cpp source; no downloads"
+	@echo "  source: LLAMA_CPP_SRC=$(LLAMA_CPP_SRC)"
+	@echo "  accelerator: GGML_XSAI=$(GGML_XSAI) (OFF builds CPU only)"
+	@echo "  *_HOME are legacy override aliases; CMake >= 3.24 is required"
 	@echo "  make -C firmware/riscv-rootfs/apps/llama.cpp print-config"
 	@echo "  make -C firmware/riscv-rootfs/apps/llama.cpp prepare-model"
 	@echo "  make -C firmware/riscv-rootfs/apps/llama.cpp prepare-stories110M"
@@ -213,9 +209,9 @@ help:
 print-config:
 	@echo "LLAMA_CPP_SRC=$(LLAMA_CPP_SRC)"
 	@echo "LLAMA_CPP_HOME=$(LLAMA_CPP_HOME)"
-	@echo "MNN_SRC=$(MNN_SRC)"
-	@echo "XSAI_ALLOC_SRC=$(XSAI_ALLOC_SRC)"
-	@echo "XSAI_ALLOC_HEADER=$(XSAI_ALLOC_HEADER)"
+	@echo "GGML_XSAI=$(GGML_XSAI)"
+	@echo "XSAI_BLAS_PREFIX=$(XSAI_BLAS_PREFIX)"
+	@echo "XSAI_BLAS_DIR=$(XSAI_BLAS_DIR)"
 	@echo "MODEL_PRESET=$(MODEL_PRESET)"
 	@echo "MODEL_KIND=$(MODEL_KIND)"
 	@echo "MODEL_NAME=$(MODEL_NAME)"
@@ -230,28 +226,12 @@ print-config:
 	@echo "QUANT_TYPE=$(QUANT_TYPE)"
 	@echo "RISCV_SYSROOT=$(RISCV_SYSROOT)"
 	@echo "LLAMA_RISCV_SYSROOT=$(LLAMA_RISCV_SYSROOT)"
-	@echo "LLAMA_DIRECT_MAP_MEM_START=$(LLAMA_DIRECT_MAP_MEM_START)"
-	@echo "LLAMA_DIRECT_MAP_MEM_SIZE=$(LLAMA_DIRECT_MAP_MEM_SIZE)"
-	@echo "GGML_RV_AME=$(GGML_RV_AME)"
 	@echo "GGML_RV_ZVFBFWMA=$(GGML_RV_ZVFBFWMA)"
 	@echo "QEMU_USER_CPU_FLAGS=$(QEMU_USER_CPU_FLAGS)"
 
 repo: source-ready
 
-# Legacy target name now validates only. CMake substitutes the MNN source on
-# ggml-cpu targets in the build graph; it never writes into LLAMA_CPP_SRC.
-xsai-alloc-sync: allocator-ready
-
-allocator-ready:
-	@for src in "$(XSAI_ALLOC_SRC)" "$(XSAI_ALLOC_HEADER)"; do \
-		test -f "$$src" || { \
-			echo "error: llama.cpp requires the MNN allocator: $$src" >&2; \
-			echo "hint: acquire locked software/MNN via the parent workspace, or set MNN_SRC (or XSAI_ALLOC_SRC/XSAI_ALLOC_HEADER) explicitly" >&2; \
-			exit 1; \
-		}; \
-	done
-
-source-ready: allocator-ready
+source-ready:
 	@if [ ! -f "$(LLAMA_CPP_HOME)/CMakeLists.txt" ]; then \
 		echo "error: llama.cpp source not found at $(LLAMA_CPP_HOME)" >&2; \
 		echo "hint: acquire the locked source at $(LLAMA_CPP_DEFAULT_HOME) via the parent workspace, or set LLAMA_CPP_SRC=/path/to/llama.cpp explicitly" >&2; \
@@ -270,7 +250,8 @@ $(ROOTFS_BUILD_DIR):
 .PHONY: host-configure target-configure host-tools
 
 host-configure: | source-ready
-	@if [ -f "$(HOST_BUILD_DIR)/CMakeCache.txt" ]; then \
+	@fresh=; \
+	if [ -f "$(HOST_BUILD_DIR)/CMakeCache.txt" ]; then \
 		cached_c_flags=$$(grep '^CMAKE_C_FLAGS:STRING=' "$(HOST_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_cxx_flags=$$(grep '^CMAKE_CXX_FLAGS:STRING=' "$(HOST_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_openssl=$$(grep '^LLAMA_OPENSSL:BOOL=' "$(HOST_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
@@ -282,13 +263,13 @@ host-configure: | source-ready
 		   [ "$$cached_cxx_flags" != "$$expected_cxx_flags" ] || \
 		   [ "$$cached_openssl" != "$$expected_openssl" ]; then \
 			echo "Reconfiguring llama.cpp host build with native compilers and host flags..."; \
-			rm -rf "$(HOST_BUILD_DIR)"; \
+			fresh=--fresh; \
 		fi; \
-	fi
-	@$(CMAKE) -S $(LLAMA_CPP_HOME) -B $(HOST_BUILD_DIR) $(HOST_CMAKE_ARGS)
+	fi; \
+	$(CMAKE) $$fresh -S $(LLAMA_CPP_HOME) -B $(HOST_BUILD_DIR) $(HOST_CMAKE_ARGS)
 
 
-$(HOST_CONVERT_BIN): source-ready $(THIS_MAKEFILE) $(wildcard $(LLAMA_CPP_HOME)/CMakeLists.txt) $(XSAI_ALLOC_CMAKE_HOOK)
+$(HOST_CONVERT_BIN): source-ready $(THIS_MAKEFILE) $(wildcard $(LLAMA_CPP_HOME)/CMakeLists.txt)
 	@$(MAKE) --no-print-directory host-configure
 	@$(CMAKE) --build $(HOST_BUILD_DIR) --target llama-convert-llama2c-to-ggml llama-quantize llama-bench llama-batched-bench -j$(NPROC)
 	@touch "$(HOST_TOOLS_STAMP)"
@@ -302,9 +283,7 @@ $(HOST_BENCH_BIN) $(HOST_BATCHED_BENCH_BIN): $(HOST_CONVERT_BIN)
 
 host-tools: $(HOST_CONVERT_BIN) $(HOST_QUANTIZE_BIN) $(HOST_BENCH_BIN) $(HOST_BATCHED_BENCH_BIN)
 
-$(TARGET_TOOLS_STAMP): target-configure $(XSAI_ALLOC_CMAKE_HOOK)
-	# Let CMake's incremental dependency graph track source/allocator overrides;
-	# timestamps alone cannot identify a different (possibly older) source tree.
+$(TARGET_TOOLS_STAMP): target-configure
 	@$(CMAKE) --build $(TARGET_BUILD_DIR) --target llama-simple llama-simple-xsai llama-bench llama-batched-bench test-backend-ops -j$(NPROC)
 	@touch $@
 
@@ -317,57 +296,59 @@ target-configure: | source-ready
 		echo "error: clang not found at $(LLVM_HOME)/bin/clang" >&2; \
 		exit 1; \
 	fi
-	@if [ -f "$(TARGET_BUILD_DIR)/CMakeCache.txt" ] && [ ! -f "$(TARGET_BUILD_DIR)/Makefile" ]; then \
-		echo "Reconfiguring incomplete llama.cpp RISC-V build directory..."; \
-		rm -rf "$(TARGET_BUILD_DIR)"; \
+ifeq ($(GGML_XSAI),ON)
+	@test -f "$(LLAMA_CPP_SRC)/ggml/src/ggml-xsai/CMakeLists.txt" || \
+		{ echo "error: selected llama.cpp lacks ggml-xsai" >&2; exit 1; }
+	@if [ ! -f "$(XSAI_BLAS_DIR)/xsai-blas-config.cmake" ]; then \
+		echo "error: xsai-blas CMake package not found at $(XSAI_BLAS_DIR)" >&2; \
+		echo "hint: build and install xsai-blas, or set XSAI_BLAS_PREFIX=/path/to/install" >&2; \
+		exit 1; \
 	fi
-	@if [ -f "$(TARGET_BUILD_DIR)/CMakeCache.txt" ]; then \
+endif
+	@fresh=; \
+	if [ -f "$(TARGET_BUILD_DIR)/CMakeCache.txt" ]; then \
+		if [ ! -f "$(TARGET_BUILD_DIR)/Makefile" ]; then \
+			echo "Reconfiguring incomplete llama.cpp RISC-V build directory..."; \
+			fresh=--fresh; \
+		fi; \
 		cached_sysroot=$$(grep '^RISCV_SYSROOT:PATH=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
-		cached_phys_base=$$(grep '^RESERVED_PHYS_BASE_ADDR:' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
-		cached_mem_size=$$(grep '^RESERVED_MEMORY_SIZE:' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_build_tools=$$(grep '^LLAMA_BUILD_TOOLS:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_build_tests=$$(grep '^LLAMA_BUILD_TESTS:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_openssl=$$(grep '^LLAMA_OPENSSL:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
-		cached_rv_ame=$$(grep '^GGML_RV_AME:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
+		cached_ggml_xsai=$$(grep '^GGML_XSAI:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
+		cached_xsai_blas_dir=$$(grep '^xsai-blas_DIR:' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_zvfbfwma=$$(grep '^GGML_RV_ZVFBFWMA:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
-		expected_phys_base='$(LLAMA_DIRECT_MAP_MEM_START)ul'; \
-		expected_mem_size='$(LLAMA_DIRECT_MAP_MEM_SIZE)ul'; \
 		expected_build_tools='ON'; \
 		expected_build_tests='ON'; \
 		expected_openssl='OFF'; \
-		expected_rv_ame='$(GGML_RV_AME)'; \
+		expected_ggml_xsai='$(GGML_XSAI)'; \
+		expected_xsai_blas_dir='$(if $(filter ON,$(GGML_XSAI)),$(XSAI_BLAS_DIR),)'; \
 		expected_zvfbfwma='$(GGML_RV_ZVFBFWMA)'; \
 		if [ "$$cached_sysroot" != "$(LLAMA_RISCV_SYSROOT)" ] || \
-		   [ "$$cached_phys_base" != "$$expected_phys_base" ] || \
-		   [ "$$cached_mem_size" != "$$expected_mem_size" ] || \
 		   [ "$$cached_build_tools" != "$$expected_build_tools" ] || \
 		   [ "$$cached_build_tests" != "$$expected_build_tests" ] || \
 		   [ "$$cached_openssl" != "$$expected_openssl" ] || \
-		   [ "$$cached_rv_ame" != "$$expected_rv_ame" ] || \
+		   [ "$$cached_ggml_xsai" != "$$expected_ggml_xsai" ] || \
+		   { [ -n "$$expected_xsai_blas_dir" ] && [ "$$cached_xsai_blas_dir" != "$$expected_xsai_blas_dir" ]; } || \
 		   [ "$$cached_zvfbfwma" != "$$expected_zvfbfwma" ]; then \
 			echo "Reconfiguring llama.cpp RISC-V build due to cache mismatch..."; \
-			rm -rf "$(TARGET_BUILD_DIR)"; \
+			fresh=--fresh; \
 		fi; \
-	fi
-	@$(CMAKE) -S $(LLAMA_CPP_HOME) -B $(TARGET_BUILD_DIR) $(TARGET_CMAKE_ARGS)
+	fi; \
+	$(CMAKE) $$fresh -S $(LLAMA_CPP_HOME) -B $(TARGET_BUILD_DIR) $(TARGET_CMAKE_ARGS)
 
 $(TARGET_SIMPLE_BIN) $(TARGET_SIMPLE_XSAI_BIN) $(TARGET_BENCH_BIN) $(TARGET_BATCHED_BENCH_BIN) $(TARGET_TEST_BACKEND_OPS_BIN): $(TARGET_TOOLS_STAMP)
 	@test -x "$@"
 
 riscv: $(TARGET_SIMPLE_BIN) $(TARGET_SIMPLE_XSAI_BIN) $(TARGET_BENCH_BIN) $(TARGET_BATCHED_BENCH_BIN) $(TARGET_TEST_BACKEND_OPS_BIN)
 
+ifneq ($(strip $(MODEL_SOURCE_PATH)),)
+$(MODEL_SOURCE_FILE): FORCE | $(MODEL_DIR)
+else
 $(MODEL_SOURCE_FILE): | $(MODEL_DIR)
-	@if [ -n "$(MODEL_SOURCE_URL)" ]; then \
-		if command -v curl >/dev/null 2>&1; then \
-			curl -L --fail -o "$@" "$(MODEL_SOURCE_URL)"; \
-		elif command -v wget >/dev/null 2>&1; then \
-			wget -O "$@" "$(MODEL_SOURCE_URL)"; \
-		else \
-			echo "error: neither curl nor wget is available" >&2; \
-			exit 1; \
-		fi; \
-	elif [ -n "$(MODEL_SOURCE_PATH)" ]; then \
-		src="$(abspath $(MODEL_SOURCE_PATH))"; \
+endif
+	@if [ -n "$(MODEL_SOURCE_PATH)" ]; then \
+		src="$(MODEL_SOURCE_PATH)"; \
 		dst="$(abspath $@)"; \
 		if [ ! -f "$$src" ]; then \
 			echo "error: model source path not found: $$src" >&2; \
@@ -375,6 +356,15 @@ $(MODEL_SOURCE_FILE): | $(MODEL_DIR)
 		fi; \
 		if [ "$$src" != "$$dst" ] && { [ ! -f "$@" ] || ! cmp -s "$$src" "$@"; }; then \
 			cp -Lf "$$src" "$@"; \
+		fi; \
+	elif [ -n "$(MODEL_SOURCE_URL)" ]; then \
+		if command -v curl >/dev/null 2>&1; then \
+			curl -L --fail -o "$@" "$(MODEL_SOURCE_URL)"; \
+		elif command -v wget >/dev/null 2>&1; then \
+			wget -O "$@" "$(MODEL_SOURCE_URL)"; \
+		else \
+			echo "error: neither curl nor wget is available" >&2; \
+			exit 1; \
 		fi; \
 	else \
 		echo "error: set MODEL_SOURCE_URL or MODEL_SOURCE_PATH" >&2; \
@@ -394,10 +384,12 @@ $(MODEL_GGUF): $(MODEL_SOURCE_FILE) $(HOST_CONVERT_BIN)
 			--llama2c-output-model $(MODEL_GGUF); \
 	fi
 else
-$(MODEL_GGUF): $(MODEL_SOURCE_FILE)
+ifneq ($(abspath $(MODEL_SOURCE_FILE)),$(abspath $(MODEL_GGUF)))
+$(MODEL_GGUF): $(MODEL_SOURCE_FILE) $(if $(MODEL_SOURCE_PATH),FORCE)
 	@if [ "$(abspath $(MODEL_SOURCE_FILE))" != "$(abspath $(MODEL_GGUF))" ] && { [ ! -f "$@" ] || ! cmp -s "$(MODEL_SOURCE_FILE)" "$@"; }; then \
 		cp -Lf $(MODEL_SOURCE_FILE) $(MODEL_GGUF); \
 	fi
+endif
 endif
 
 ifeq ($(MODEL_QUANTIZE_ENABLED),1)
@@ -453,7 +445,7 @@ $(ROOTFS_WRAPPER): $(ROOTFS_WRAPPER_SRC)
 	@mkdir -p $(ROOTFS_BUILD_DIR)
 	install -m 755 $(ROOTFS_WRAPPER_SRC) $@
 
-$(ROOTFS_MODEL_FILE): $(MODEL_READY_FILE) | $(ROOTFS_BUILD_DIR)
+$(ROOTFS_MODEL_FILE): FORCE $(MODEL_READY_FILE) | $(ROOTFS_BUILD_DIR)
 	@if [ ! -f "$@" ] || ! cmp -s "$(MODEL_READY_FILE)" "$@"; then \
 		install -m 644 $(MODEL_READY_FILE) $(ROOTFS_MODEL_FILE); \
 	fi
@@ -477,7 +469,7 @@ run-user: $(TARGET_SIMPLE_BIN) $(RUN_MODEL)
 		echo "error: RISCV_SYSROOT is empty; ensure riscv64-unknown-linux-gnu-gcc -print-sysroot works" >&2; \
 		exit 1; \
 	fi
-	XSAI_ALLOC_MODE=malloc $(QEMU_HOME)/build/qemu-riscv64 -cpu $(QEMU_USER_CPU_FLAGS) -L $(RISCV_SYSROOT) $(TARGET_SIMPLE_BIN) -m $(RUN_MODEL) $(RUN_ARGS) "$(RUN_PROMPT)"
+	$(if $(filter ON,$(GGML_XSAI)),XSAI_ALLOC_MODE=anon) $(QEMU_HOME)/build/qemu-riscv64 -cpu $(QEMU_USER_CPU_FLAGS) -L $(RISCV_SYSROOT) $(TARGET_SIMPLE_BIN) -m $(RUN_MODEL) $(RUN_ARGS) "$(RUN_PROMPT)"
 
 test-backend-ops-user: $(TARGET_TEST_BACKEND_OPS_BIN)
 	@if [ ! -x "$(QEMU_HOME)/build/qemu-riscv64" ]; then \
@@ -488,7 +480,12 @@ test-backend-ops-user: $(TARGET_TEST_BACKEND_OPS_BIN)
 		echo "error: RISCV_SYSROOT is empty; ensure riscv64-unknown-linux-gnu-gcc -print-sysroot works" >&2; \
 		exit 1; \
 	fi
-	XSAI_ALLOC_MODE=malloc $(QEMU_HOME)/build/qemu-riscv64 -cpu $(QEMU_USER_CPU_FLAGS) -L $(RISCV_SYSROOT) $(TARGET_TEST_BACKEND_OPS_BIN) $(TEST_BACKEND_OPS_ARGS)
+	@log="$(TARGET_BUILD_DIR)/test-backend-ops.log"; \
+	$(if $(filter ON,$(GGML_XSAI)),XSAI_ALLOC_MODE=anon) "$(QEMU_HOME)/build/qemu-riscv64" -cpu "$(QEMU_USER_CPU_FLAGS)" \
+		-L "$(RISCV_SYSROOT)" "$(TARGET_TEST_BACKEND_OPS_BIN)" $(TEST_BACKEND_OPS_ARGS) >"$$log" 2>&1 || \
+		{ status=$$?; cat "$$log"; exit $$status; }; \
+	cat "$$log"; grep -q 'Backend $(TEST_BACKEND): .*OK' "$$log" && \
+		grep -Eq '^[[:space:]]+[1-9][0-9]*/[1-9][0-9]* tests passed' "$$log"
 
 clean:
 	rm -rf $(HOST_BUILD_DIR) $(TARGET_BUILD_DIR)

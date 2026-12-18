@@ -3,7 +3,7 @@
 set -eu
 
 XSAI_MODE="${XSAI_MODE:-manual}"
-WORKLOAD="${WORKLOAD:-llama-fake-bench-suite}"
+WORKLOAD="${WORKLOAD:-llama-bench}"
 AUTO_EXIT="${AUTO_EXIT:-0}"
 DROP_SHELL="${DROP_SHELL:-1}"
 RUN_AFTER_WORKLOAD="${RUN_AFTER_WORKLOAD:-1}"
