@@ -27,6 +27,24 @@ ifneq ($(GGML_XSAI),OFF)
 $(error GGML_XSAI must be ON or OFF)
 endif
 endif
+GGML_XSAI_FUSED_Q8 ?= OFF
+GGML_XSAI_PROJECTIONS ?= OFF
+ifneq ($(GGML_XSAI_FUSED_Q8),ON)
+ifneq ($(GGML_XSAI_FUSED_Q8),OFF)
+$(error GGML_XSAI_FUSED_Q8 must be ON or OFF)
+endif
+endif
+ifneq ($(GGML_XSAI_PROJECTIONS),ON)
+ifneq ($(GGML_XSAI_PROJECTIONS),OFF)
+$(error GGML_XSAI_PROJECTIONS must be ON or OFF)
+endif
+endif
+ifeq ($(GGML_XSAI_FUSED_Q8):$(GGML_XSAI),ON:OFF)
+$(error GGML_XSAI_FUSED_Q8 requires GGML_XSAI=ON)
+endif
+ifeq ($(GGML_XSAI_PROJECTIONS):$(GGML_XSAI_FUSED_Q8),ON:OFF)
+$(error GGML_XSAI_PROJECTIONS requires GGML_XSAI_FUSED_Q8=ON)
+endif
 XSAI_BLAS_PREFIX ?= $(XS_PROJECT_ROOT)/build/xsai-blas/linux/install
 override XSAI_BLAS_PREFIX := $(abspath $(XSAI_BLAS_PREFIX))
 XSAI_BLAS_DIR := $(XSAI_BLAS_PREFIX)/lib/cmake/xsai-blas
@@ -183,12 +201,14 @@ TARGET_CMAKE_ARGS = \
 
 ifeq ($(GGML_XSAI),ON)
 TARGET_CMAKE_ARGS += \
+	-DGGML_XSAI_FUSED_Q8=$(GGML_XSAI_FUSED_Q8) \
+	-DGGML_XSAI_PROJECTIONS=$(GGML_XSAI_PROJECTIONS) \
 	-Dxsai-blas_DIR=$(XSAI_BLAS_DIR)
 endif
 
 .DEFAULT_GOAL := $(TARGET_SIMPLE_BIN)
 
-.PHONY: FORCE repo source-ready host-tools riscv fetch-model convert-model quantize-model \
+.PHONY: FORCE repo source-ready host-tools riscv target-configure xsai-tests fetch-model convert-model quantize-model \
 	prepare-model prepare-stories15m prepare-stories110M install install-model rootfs \
 	run-user test-backend-ops-user print-config clean distclean help
 
@@ -199,6 +219,7 @@ help:
 	@echo "  source-ready / repo: validate selected llama.cpp source; no downloads"
 	@echo "  source: LLAMA_CPP_SRC=$(LLAMA_CPP_SRC)"
 	@echo "  accelerator: GGML_XSAI=$(GGML_XSAI) (OFF builds CPU only)"
+	@echo "  xsai-tests: cross-build test-xsai and test-xsai-gguf (requires GGML_XSAI=ON)"
 	@echo "  *_HOME are legacy override aliases; CMake >= 3.24 is required"
 	@echo "  make -C firmware/riscv-rootfs/apps/llama.cpp print-config"
 	@echo "  make -C firmware/riscv-rootfs/apps/llama.cpp prepare-model"
@@ -210,6 +231,8 @@ print-config:
 	@echo "LLAMA_CPP_SRC=$(LLAMA_CPP_SRC)"
 	@echo "LLAMA_CPP_HOME=$(LLAMA_CPP_HOME)"
 	@echo "GGML_XSAI=$(GGML_XSAI)"
+	@echo "GGML_XSAI_FUSED_Q8=$(GGML_XSAI_FUSED_Q8)"
+	@echo "GGML_XSAI_PROJECTIONS=$(GGML_XSAI_PROJECTIONS)"
 	@echo "XSAI_BLAS_PREFIX=$(XSAI_BLAS_PREFIX)"
 	@echo "XSAI_BLAS_DIR=$(XSAI_BLAS_DIR)"
 	@echo "MODEL_PRESET=$(MODEL_PRESET)"
@@ -287,6 +310,15 @@ $(TARGET_TOOLS_STAMP): target-configure
 	@$(CMAKE) --build $(TARGET_BUILD_DIR) --target llama-simple llama-simple-xsai llama-bench llama-batched-bench test-backend-ops -j$(NPROC)
 	@touch $@
 
+ifeq ($(GGML_XSAI),ON)
+xsai-tests: target-configure
+	@$(CMAKE) --build "$(TARGET_BUILD_DIR)" --target test-xsai test-xsai-gguf -j$(NPROC)
+	@test -x "$(TARGET_BUILD_DIR)/bin/test-xsai" && test -x "$(TARGET_BUILD_DIR)/bin/test-xsai-gguf"
+else
+xsai-tests:
+	@echo "error: xsai-tests requires GGML_XSAI=ON" >&2; exit 1
+endif
+
 target-configure: | source-ready
 	@if [ -z "$(LLVM_HOME)" ]; then \
 		echo "error: LLVM_HOME is not set" >&2; \
@@ -299,6 +331,10 @@ target-configure: | source-ready
 ifeq ($(GGML_XSAI),ON)
 	@test -f "$(LLAMA_CPP_SRC)/ggml/src/ggml-xsai/CMakeLists.txt" || \
 		{ echo "error: selected llama.cpp lacks ggml-xsai" >&2; exit 1; }
+ifeq ($(GGML_XSAI_PROJECTIONS),ON)
+	@test -f "$(XSAI_BLAS_PREFIX)/include/xsai/projections.hpp" || \
+		{ echo "error: selected xsai-blas lacks projections.hpp" >&2; exit 1; }
+endif
 	@if [ ! -f "$(XSAI_BLAS_DIR)/xsai-blas-config.cmake" ]; then \
 		echo "error: xsai-blas CMake package not found at $(XSAI_BLAS_DIR)" >&2; \
 		echo "hint: build and install xsai-blas, or set XSAI_BLAS_PREFIX=/path/to/install" >&2; \
@@ -316,6 +352,7 @@ endif
 		cached_build_tests=$$(grep '^LLAMA_BUILD_TESTS:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_openssl=$$(grep '^LLAMA_OPENSSL:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_ggml_xsai=$$(grep '^GGML_XSAI:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
+		cached_llama_src=$$(grep '^CMAKE_HOME_DIRECTORY:INTERNAL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | cut -d= -f2-); \
 		cached_xsai_blas_dir=$$(grep '^xsai-blas_DIR:' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		cached_zvfbfwma=$$(grep '^GGML_RV_ZVFBFWMA:BOOL=' "$(TARGET_BUILD_DIR)/CMakeCache.txt" | head -n1 | cut -d= -f2-); \
 		expected_build_tools='ON'; \
@@ -324,7 +361,8 @@ endif
 		expected_ggml_xsai='$(GGML_XSAI)'; \
 		expected_xsai_blas_dir='$(if $(filter ON,$(GGML_XSAI)),$(XSAI_BLAS_DIR),)'; \
 		expected_zvfbfwma='$(GGML_RV_ZVFBFWMA)'; \
-		if [ "$$cached_sysroot" != "$(LLAMA_RISCV_SYSROOT)" ] || \
+		if [ "$$cached_llama_src" != "$(realpath $(LLAMA_CPP_HOME))" ] || \
+		   [ "$$cached_sysroot" != "$(LLAMA_RISCV_SYSROOT)" ] || \
 		   [ "$$cached_build_tools" != "$$expected_build_tools" ] || \
 		   [ "$$cached_build_tests" != "$$expected_build_tests" ] || \
 		   [ "$$cached_openssl" != "$$expected_openssl" ] || \
@@ -336,6 +374,11 @@ endif
 		fi; \
 	fi; \
 	$(CMAKE) $$fresh -S $(LLAMA_CPP_HOME) -B $(TARGET_BUILD_DIR) $(TARGET_CMAKE_ARGS)
+ifeq ($(GGML_XSAI_PROJECTIONS),ON)
+	@grep -Fxq 'GGML_XSAI_PROJECTIONS:BOOL=ON' "$(TARGET_BUILD_DIR)/CMakeCache.txt" && \
+		grep -Fxq 'GGML_XSAI_FUSED_Q8:BOOL=ON' "$(TARGET_BUILD_DIR)/CMakeCache.txt" || \
+		{ echo "error: selected llama.cpp lacks GGML_XSAI_PROJECTIONS or GGML_XSAI_FUSED_Q8" >&2; exit 1; }
+endif
 
 $(TARGET_SIMPLE_BIN) $(TARGET_SIMPLE_XSAI_BIN) $(TARGET_BENCH_BIN) $(TARGET_BATCHED_BENCH_BIN) $(TARGET_TEST_BACKEND_OPS_BIN): $(TARGET_TOOLS_STAMP)
 	@test -x "$@"
