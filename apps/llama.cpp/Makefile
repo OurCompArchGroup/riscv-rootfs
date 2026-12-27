@@ -21,29 +21,11 @@ LLAMA_CPP_DEFAULT_HOME := $(XSAI_ENV_ROOT)/software/llama.cpp
 LLAMA_CPP_SRC ?= $(or $(LLAMA_CPP_HOME),$(LLAMA_CPP_DEFAULT_HOME))
 override LLAMA_CPP_SRC := $(abspath $(LLAMA_CPP_SRC))
 override LLAMA_CPP_HOME := $(LLAMA_CPP_SRC)
-GGML_XSAI ?= OFF
+GGML_XSAI ?= ON
 ifneq ($(GGML_XSAI),ON)
 ifneq ($(GGML_XSAI),OFF)
 $(error GGML_XSAI must be ON or OFF)
 endif
-endif
-GGML_XSAI_FUSED_Q8 ?= OFF
-GGML_XSAI_PROJECTIONS ?= OFF
-ifneq ($(GGML_XSAI_FUSED_Q8),ON)
-ifneq ($(GGML_XSAI_FUSED_Q8),OFF)
-$(error GGML_XSAI_FUSED_Q8 must be ON or OFF)
-endif
-endif
-ifneq ($(GGML_XSAI_PROJECTIONS),ON)
-ifneq ($(GGML_XSAI_PROJECTIONS),OFF)
-$(error GGML_XSAI_PROJECTIONS must be ON or OFF)
-endif
-endif
-ifeq ($(GGML_XSAI_FUSED_Q8):$(GGML_XSAI),ON:OFF)
-$(error GGML_XSAI_FUSED_Q8 requires GGML_XSAI=ON)
-endif
-ifeq ($(GGML_XSAI_PROJECTIONS):$(GGML_XSAI_FUSED_Q8),ON:OFF)
-$(error GGML_XSAI_PROJECTIONS requires GGML_XSAI_FUSED_Q8=ON)
 endif
 XSAI_BLAS_PREFIX ?= $(XS_PROJECT_ROOT)/build/xsai-blas/linux/install
 override XSAI_BLAS_PREFIX := $(abspath $(XSAI_BLAS_PREFIX))
@@ -201,8 +183,6 @@ TARGET_CMAKE_ARGS = \
 
 ifeq ($(GGML_XSAI),ON)
 TARGET_CMAKE_ARGS += \
-	-DGGML_XSAI_FUSED_Q8=$(GGML_XSAI_FUSED_Q8) \
-	-DGGML_XSAI_PROJECTIONS=$(GGML_XSAI_PROJECTIONS) \
 	-Dxsai-blas_DIR=$(XSAI_BLAS_DIR)
 endif
 
@@ -231,8 +211,6 @@ print-config:
 	@echo "LLAMA_CPP_SRC=$(LLAMA_CPP_SRC)"
 	@echo "LLAMA_CPP_HOME=$(LLAMA_CPP_HOME)"
 	@echo "GGML_XSAI=$(GGML_XSAI)"
-	@echo "GGML_XSAI_FUSED_Q8=$(GGML_XSAI_FUSED_Q8)"
-	@echo "GGML_XSAI_PROJECTIONS=$(GGML_XSAI_PROJECTIONS)"
 	@echo "XSAI_BLAS_PREFIX=$(XSAI_BLAS_PREFIX)"
 	@echo "XSAI_BLAS_DIR=$(XSAI_BLAS_DIR)"
 	@echo "MODEL_PRESET=$(MODEL_PRESET)"
@@ -331,10 +309,6 @@ target-configure: | source-ready
 ifeq ($(GGML_XSAI),ON)
 	@test -f "$(LLAMA_CPP_SRC)/ggml/src/ggml-xsai/CMakeLists.txt" || \
 		{ echo "error: selected llama.cpp lacks ggml-xsai" >&2; exit 1; }
-ifeq ($(GGML_XSAI_PROJECTIONS),ON)
-	@test -f "$(XSAI_BLAS_PREFIX)/include/xsai/projections.hpp" || \
-		{ echo "error: selected xsai-blas lacks projections.hpp" >&2; exit 1; }
-endif
 	@if [ ! -f "$(XSAI_BLAS_DIR)/xsai-blas-config.cmake" ]; then \
 		echo "error: xsai-blas CMake package not found at $(XSAI_BLAS_DIR)" >&2; \
 		echo "hint: build and install xsai-blas, or set XSAI_BLAS_PREFIX=/path/to/install" >&2; \
@@ -374,12 +348,6 @@ endif
 		fi; \
 	fi; \
 	$(CMAKE) $$fresh -S $(LLAMA_CPP_HOME) -B $(TARGET_BUILD_DIR) $(TARGET_CMAKE_ARGS)
-ifeq ($(GGML_XSAI_PROJECTIONS),ON)
-	@grep -Fxq 'GGML_XSAI_PROJECTIONS:BOOL=ON' "$(TARGET_BUILD_DIR)/CMakeCache.txt" && \
-		grep -Fxq 'GGML_XSAI_FUSED_Q8:BOOL=ON' "$(TARGET_BUILD_DIR)/CMakeCache.txt" || \
-		{ echo "error: selected llama.cpp lacks GGML_XSAI_PROJECTIONS or GGML_XSAI_FUSED_Q8" >&2; exit 1; }
-endif
-
 $(TARGET_SIMPLE_BIN) $(TARGET_SIMPLE_XSAI_BIN) $(TARGET_BENCH_BIN) $(TARGET_BATCHED_BENCH_BIN) $(TARGET_TEST_BACKEND_OPS_BIN): $(TARGET_TOOLS_STAMP)
 	@test -x "$@"
 
