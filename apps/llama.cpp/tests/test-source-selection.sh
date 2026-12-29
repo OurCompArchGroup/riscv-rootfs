@@ -12,7 +12,7 @@ printf 'Test artifacts (retained): %s\n' "$scratch"
 # Isolate make from caller overrides and source trees. Seed local repo copies
 # while leaving canonical directories absent: implicit fallback must NOT occur.
 unset MNN_SRC MNN_HOME NCNN_SRC NCNN_HOME LLAMA_CPP_SRC LLAMA_CPP_HOME
-unset GGML_XSAI GGML_XSAI_FUSED_Q8 GGML_XSAI_PROJECTIONS XSAI_BLAS_PREFIX MAKEFLAGS MFLAGS MAKEOVERRIDES
+unset GGML_XSAI XSAI_BLAS_PREFIX MAKEFLAGS MFLAGS MAKEOVERRIDES
 unset MOBILENET_V2_ONNX_URL MOBILENET_V2_ONNX_SHA256 ONNX_FILE
 unset XSAI_ENV_ROOT XS_PROJECT_ROOT RISCV_ROOTFS_HOME ROOTFS_BUILD_DIR
 mkdir -p "$scratch/workspace/mk"
@@ -81,13 +81,11 @@ expect_failure 'supply ONNX_FILE' make -s -C "$fake_apps/mnn" model-source-ready
 # Absolute canonical default is stable even though the local repo exists.
 make -s -C "$fake_apps/llama.cpp" print-config >"$scratch/config.log"
 grep -Fxq "LLAMA_CPP_SRC=$scratch/workspace/software/llama.cpp" "$scratch/config.log"
-grep -Fxq "GGML_XSAI=OFF" "$scratch/config.log"
-grep -Fxq "GGML_XSAI_FUSED_Q8=OFF" "$scratch/config.log"
-grep -Fxq "GGML_XSAI_PROJECTIONS=OFF" "$scratch/config.log"
+grep -Fxq "GGML_XSAI=ON" "$scratch/config.log"
 grep -Fxq "XSAI_BLAS_PREFIX=$scratch/workspace/build/xsai-blas/linux/install" "$scratch/config.log"
 grep -Fxq "XSAI_BLAS_DIR=$scratch/workspace/build/xsai-blas/linux/install/lib/cmake/xsai-blas" "$scratch/config.log"
-if grep -Eq '^(MNN_SRC|XSAI_ALLOC_SRC|XSAI_ALLOC_HEADER|GGML_RV_AME)=' "$scratch/config.log"; then
-    echo "FAIL: legacy allocator or AME knobs leaked into print-config" >&2
+if grep -Eq '^(MNN_SRC|XSAI_ALLOC_SRC|XSAI_ALLOC_HEADER|GGML_RV_AME|GGML_XSAI_FUSED_Q8|GGML_XSAI_PROJECTIONS)=' "$scratch/config.log"; then
+    echo "FAIL: legacy allocator or internal XSAI knobs leaked into print-config" >&2
     exit 1
 fi
 
@@ -100,7 +98,7 @@ expect_failure 'xsai-blas CMake package not found' make -s -C "$fake_apps/llama.
     LLAMA_CPP_SRC=repo LLVM_HOME="$scratch/workspace/llvm-home" GGML_XSAI=ON
 
 make -s -n -C "$fake_apps/llama.cpp" target-configure \
-    LLAMA_CPP_SRC=repo LLVM_HOME="$workspace/llvm-home" \
+    LLAMA_CPP_SRC=repo LLVM_HOME="$workspace/llvm-home" GGML_XSAI=OFF \
     TARGET_BUILD_DIR="$scratch/target-off" >"$scratch/target-off.log"
 grep -Fq -- "-DGGML_XSAI=OFF" "$scratch/target-off.log"
 if grep -Fq -- "-Dxsai-blas_DIR=" "$scratch/target-off.log"; then
@@ -113,26 +111,12 @@ make -s -n -C "$fake_apps/llama.cpp" target-configure \
     TARGET_BUILD_DIR="$scratch/target-on" GGML_XSAI=ON \
     XSAI_BLAS_PREFIX="$scratch/xsai-install" >"$scratch/target-on.log"
 grep -Fq -- "-DGGML_XSAI=ON" "$scratch/target-on.log"
-grep -Fq -- "-DGGML_XSAI_PROJECTIONS=OFF" "$scratch/target-on.log"
-expect_failure 'must be ON or OFF' make -s -C "$fake_apps/llama.cpp" print-config GGML_XSAI_FUSED_Q8=
-expect_failure 'must be ON or OFF' make -s -C "$fake_apps/llama.cpp" print-config 'GGML_XSAI_PROJECTIONS=ON OFF'
-expect_failure 'requires GGML_XSAI=ON' make -s -C "$fake_apps/llama.cpp" print-config GGML_XSAI_FUSED_Q8=ON
-expect_failure 'requires GGML_XSAI_FUSED_Q8=ON' make -s -C "$fake_apps/llama.cpp" print-config GGML_XSAI_PROJECTIONS=ON
-project_args=(-s -C "$fake_apps/llama.cpp" target-configure LLAMA_CPP_SRC=repo LLVM_HOME="$scratch/workspace/llvm-home"
-    TARGET_BUILD_DIR="$scratch/target-on" GGML_XSAI=ON GGML_XSAI_FUSED_Q8=ON GGML_XSAI_PROJECTIONS=ON
-    XSAI_BLAS_PREFIX="$scratch/xsai-install" CMAKE=echo)
-expect_failure 'xsai-tests requires GGML_XSAI=ON' make -s -C "$fake_apps/llama.cpp" xsai-tests
-expect_failure 'lacks projections.hpp' make "${project_args[@]}"
-mkdir -p "$scratch/xsai-install/include/xsai"
-touch "$scratch/xsai-install/include/xsai/projections.hpp"
-mkdir -p "$scratch/target-on"
-printf 'GGML_XSAI_PROJECTIONS:UNINITIALIZED=ON\n' >"$scratch/target-on/CMakeCache.txt"
-expect_failure 'lacks GGML_XSAI_PROJECTIONS' make "${project_args[@]}"
-printf 'GGML_XSAI_PROJECTIONS:BOOL=ON\nGGML_XSAI_FUSED_Q8:BOOL=ON\n' >"$scratch/target-on/CMakeCache.txt"
-make "${project_args[@]}" >"$scratch/projections.log"
-grep -Fq -- "-DGGML_XSAI_FUSED_Q8=ON" "$scratch/projections.log"
-grep -Fq -- "-DGGML_XSAI_PROJECTIONS=ON" "$scratch/projections.log"
 grep -Fq -- "-Dxsai-blas_DIR=$scratch/xsai-install/lib/cmake/xsai-blas" "$scratch/target-on.log"
+if grep -Eq -- '-DGGML_XSAI_(FUSED_Q8|PROJECTIONS)=' "$scratch/target-off.log" "$scratch/target-on.log"; then
+    echo "FAIL: target-configure passed internal XSAI switches" >&2
+    exit 1
+fi
+expect_failure 'xsai-tests requires GGML_XSAI=ON' make -s -C "$fake_apps/llama.cpp" xsai-tests GGML_XSAI=OFF
 
 mkdir -p "$scratch/model-source"
 printf 'model-v1\n' > "$scratch/model-source/test.gguf"
